@@ -7,6 +7,8 @@ export interface Env {
   ENVIRONMENT?: string;
 }
 
+export type UserRole = 'player' | 'admin';
+
 export interface AuthTokenPayload {
   sub: string;
   username: string;
@@ -18,6 +20,9 @@ export interface AuthTokenPayload {
 
 export interface AppVariables {
   authUser: AuthTokenPayload;
+  authRole: UserRole;
+  authEmailNorm: string | null;
+  isOwner: boolean;
 }
 
 export type GameMode = 'shooter' | 'parkour';
@@ -99,6 +104,8 @@ export interface FreeTierUsageSnapshot {
     d1Writes: number;
     roomsCreated: number;
     matchesCompleted: number;
+    apiErrors: number;
+    doRequests: number;
   };
   freeTierLimits: {
     workerRequestsPerDay: number;
@@ -111,7 +118,13 @@ export interface FreeTierUsageSnapshot {
     workerRequests: number;
     d1Reads: number;
     d1Writes: number;
+    doRequests: number;
   };
+  quotaWarnings: Array<{
+    resource: 'workerRequests' | 'd1Reads' | 'd1Writes' | 'doRequests';
+    level: 'warning' | 'critical';
+    pct: number;
+  }>;
 }
 
 export interface FinalMatchPlayerResult {

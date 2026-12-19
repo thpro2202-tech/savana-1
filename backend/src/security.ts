@@ -254,6 +254,32 @@ export function validateDisplayName(
   return { ok: true, displayName: cleaned };
 }
 
+export const OFFICIAL_OWNER_EMAIL_NORM = 'thpro2202@gmail.com';
+
+export function isOfficialOwnerEmail(emailNorm: string | null | undefined): boolean {
+  return typeof emailNorm === 'string' && emailNorm.trim().toLowerCase() === OFFICIAL_OWNER_EMAIL_NORM;
+}
+
+export function validateEmail(
+  raw: unknown
+): { ok: true; email: string; normalized: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Email must be a string.' };
+  }
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (cleaned.length < 5 || cleaned.length > 254) {
+    return { ok: false, error: 'Email must be between 5 and 254 characters.' };
+  }
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(cleaned)) {
+    return { ok: false, error: 'Invalid email format.' };
+  }
+  return {
+    ok: true,
+    email: cleaned,
+    normalized: cleaned.toLowerCase(),
+  };
+}
+
 export function validateRoomCode(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const upper = raw.trim().toUpperCase();
@@ -367,4 +393,53 @@ export async function clearLoginRateLimit(db: D1Database, keys: string[]): Promi
   for (const key of keys) {
     await db.prepare('DELETE FROM login_attempts WHERE attempt_key = ?').bind(key).run();
   }
+}
+
+export async function checkAndConsumeAdminRateLimit(
+  db: D1Database,
+  key: string,
+  maxRequests: number = 120,
+  windowMs: number = 60_000,
+  nowMs: number = Date.now()
+): Promise<RateLimitDecision> {
+  const row = await db
+    .prepare('SELECT failed_count, window_start, locked_until FROM login_attempts WHERE attempt_key = ?')
+    .bind(key)
+    .first<{ failed_count: number; window_start: number; locked_until: number }>();
+
+  const inWindow = row && nowMs - row.window_start < windowMs;
+  const currentCount = inWindow ? row.failed_count : 0;
+  const windowStart = inWindow ? row.window_start : nowMs;
+
+  if (row && row.locked_until > nowMs) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((row.locked_until - nowMs) / 1000)),
+    };
+  }
+
+  const nextCount = currentCount + 1;
+  const lockedUntil = nextCount > maxRequests ? windowStart + windowMs : 0;
+
+  await db
+    .prepare(
+      `INSERT INTO login_attempts (attempt_key, failed_count, window_start, locked_until, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(attempt_key) DO UPDATE SET
+         failed_count = excluded.failed_count,
+         window_start = excluded.window_start,
+         locked_until = excluded.locked_until,
+         updated_at = excluded.updated_at`
+    )
+    .bind(key, nextCount, windowStart, lockedUntil, nowMs)
+    .run();
+
+  if (lockedUntil > nowMs) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)),
+    };
+  }
+
+  return { allowed: true, retryAfterSeconds: 0 };
 }

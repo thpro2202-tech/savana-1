@@ -251,6 +251,87 @@ export class GameRoomDO extends DurableObject<Env> {
       });
     }
 
+    if (request.method === 'GET' && url.pathname === '/internal/state') {
+      if (!this.meta) {
+        return Response.json({
+          initialized: false,
+          room: null,
+          players: [],
+          connectedSockets: this.ctx.getWebSockets().length,
+        });
+      }
+      return Response.json({
+        initialized: true,
+        room: this.meta,
+        players: this.serializePlayers().map((p) => ({
+          userId: p.userId,
+          username: p.username,
+          displayName: p.displayName,
+          slotIndex: p.slotIndex,
+          connected: p.connected,
+          ready: p.ready,
+          alive: p.alive,
+          kills: p.kills,
+          deaths: p.deaths,
+          headshots: p.headshots,
+          score: p.score,
+        })),
+        connectedSockets: this.ctx.getWebSockets().length,
+      });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/internal/close') {
+      let reason = 'Room closed by administrator.';
+      try {
+        const body = await request.json<{ reason?: string }>();
+        if (typeof body.reason === 'string' && body.reason.trim().length > 0) {
+          reason = body.reason.trim().slice(0, 120);
+        }
+      } catch {
+        // Optional body
+      }
+
+      const sockets = this.ctx.getWebSockets();
+      const disconnectedSockets = sockets.length;
+      const nowMs = Date.now();
+
+      this.broadcast({
+        type: 'room_closed',
+        reason,
+        byAdmin: true,
+        serverTs: nowMs,
+      });
+
+      for (const ws of sockets) {
+        try {
+          ws.close(4004, reason);
+        } catch {
+          // Ignore already closed socket
+        }
+      }
+
+      await this.ctx.storage.deleteAlarm();
+
+      if (this.meta) {
+        this.meta.status = 'closed';
+        for (const p of this.players.values()) {
+          p.connected = false;
+          p.disconnectedAt = nowMs;
+        }
+        await this.persistState();
+        await this.env.DB
+          .prepare('UPDATE active_rooms SET status = ?, current_players = 0, updated_at = ? WHERE room_code = ?')
+          .bind('closed', nowMs, this.meta.roomCode)
+          .run();
+      }
+
+      return Response.json({
+        ok: true,
+        closed: true,
+        disconnectedSockets,
+      });
+    }
+
     if (url.pathname === '/ws') {
       if (!this.meta || this.meta.status === 'closed') {
         return new Response('Room not found or closed', { status: 404 });
@@ -368,7 +449,10 @@ export class GameRoomDO extends DurableObject<Env> {
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     await this.ensureLoaded();
-    if (!this.meta) return;
+    if (!this.meta || this.meta.status === 'closed') {
+      ws.close(4004, 'Room closed');
+      return;
+    }
 
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     if (!attachment) {

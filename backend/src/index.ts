@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
+import adminUiRoutes from './admin/dashboardHtml';
 import { GameRoomDO } from './durable/GameRoomDO';
+import adminRoutes from './routes/admin';
 import authRoutes from './routes/auth';
 import cloudSaveRoutes from './routes/cloudSave';
 import leaderboardRoutes from './routes/leaderboard';
@@ -92,6 +94,8 @@ app.get('/usage', async (c) => {
 });
 
 app.route('/auth', authRoutes);
+app.route('/admin/api', adminRoutes);
+app.route('/', adminUiRoutes);
 app.route('/', profileRoutes);
 app.route('/', cloudSaveRoutes);
 app.route('/', leaderboardRoutes);
@@ -99,8 +103,13 @@ app.route('/', roomRoutes);
 
 app.notFound((c) => c.json({ error: 'Endpoint not found.' }, 404));
 
-app.onError((err, c) => {
+app.onError(async (err, c) => {
   console.error('Unhandled backend error:', err);
+  try {
+    await recordUsageDelta(c.env.DB, { apiErrors: 1 });
+  } catch {
+    // Ignore secondary telemetry write failure
+  }
   return c.json({ error: 'Internal server error.' }, 500);
 });
 

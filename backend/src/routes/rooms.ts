@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { authenticateBearerToken, extractBearerToken, requireAuth } from '../middleware/auth';
+import { authenticateUserToken, extractBearerToken, requireAuth } from '../middleware/auth';
 import { generateRoomCode, validateGameMode, validateRoomCode } from '../security';
 import type { AppVariables, Env } from '../types';
 import { recordUsageDelta } from '../usage';
@@ -155,7 +155,11 @@ roomRoutes.post('/rooms', requireAuth, async (c) => {
     .bind(roomCode, authUser.sub, title, mode, maxPlayers, isPublic, nowMs, nowMs)
     .run();
 
-  await recordUsageDelta(c.env.DB, { d1Reads: 1, d1Writes: 1, roomsCreated: 1 }, nowMs);
+  await recordUsageDelta(
+    c.env.DB,
+    { d1Reads: 1, d1Writes: 1, roomsCreated: 1, doRequests: 1 },
+    nowMs
+  );
 
   return c.json(
     {
@@ -217,7 +221,7 @@ roomRoutes.post('/rooms/:code/join', requireAuth, async (c) => {
     status: string;
   }>();
 
-  await recordUsageDelta(c.env.DB, { d1Reads: 1 });
+  await recordUsageDelta(c.env.DB, { d1Reads: 1, doRequests: 1 });
 
   if (!checkRes.ok || !checkBody.canJoin) {
     return c.json({ error: checkBody.reason ?? 'Cannot join room.' }, 409);
@@ -255,10 +259,21 @@ roomRoutes.get('/rooms/:code/ws', async (c) => {
     return c.json({ error: 'Authentication token required.' }, 401);
   }
 
-  const authUser = await authenticateBearerToken(token, c.env);
-  if (!authUser) {
+  const authResult = await authenticateUserToken(token, c.env);
+  if (!authResult.ok) {
+    if (authResult.reason === 'banned') {
+      return c.json(
+        {
+          error: 'Account is suspended.',
+          banned: true,
+          banReason: authResult.banReason ?? null,
+        },
+        403
+      );
+    }
     return c.json({ error: 'Invalid or expired session token.' }, 401);
   }
+  const authUser = authResult.payload;
 
   const roomRow = await c.env.DB
     .prepare('SELECT room_code, status FROM active_rooms WHERE room_code = ?')
@@ -274,6 +289,8 @@ roomRoutes.get('/rooms/:code/ws', async (c) => {
     .first<{ display_name: string }>();
 
   const displayName = profileRow?.display_name ?? authUser.username;
+
+  await recordUsageDelta(c.env.DB, { d1Reads: 3, doRequests: 1 });
 
   const doId = c.env.GAME_ROOMS.idFromName(roomCode);
   const stub = c.env.GAME_ROOMS.get(doId);

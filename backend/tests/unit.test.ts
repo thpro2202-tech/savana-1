@@ -5,8 +5,11 @@ import {
   generateRoomCode,
   hashPassword,
   isFiniteNumberInRange,
+  isOfficialOwnerEmail,
+  OFFICIAL_OWNER_EMAIL_NORM,
   signJwt,
   validateDisplayName,
+  validateEmail,
   validatePassword,
   validateRoomCode,
   validateUsername,
@@ -46,7 +49,7 @@ test('JWT signing verifies valid tokens and rejects tampering or expiration', as
   assert.equal(await verifyJwt(tampered, secret, now + 10_000), null);
 });
 
-test('Input validators enforce username, password, display name, and room code rules', () => {
+test('Input validators enforce username, email, password, display name, and room code rules', () => {
   assert.equal(validateUsername('ab').ok, false);
   assert.equal(validateUsername('-badname').ok, false);
   assert.deepEqual(validateUsername('Kian_FPS01'), {
@@ -54,6 +57,17 @@ test('Input validators enforce username, password, display name, and room code r
     username: 'Kian_FPS01',
     normalized: 'kian_fps01',
   });
+
+  assert.equal(validateEmail('not-an-email').ok, false);
+  assert.deepEqual(validateEmail('  THPRO2202@GMAIL.COM '), {
+    ok: true,
+    email: 'THPRO2202@GMAIL.COM',
+    normalized: 'thpro2202@gmail.com',
+  });
+  assert.equal(isOfficialOwnerEmail(OFFICIAL_OWNER_EMAIL_NORM), true);
+  assert.equal(isOfficialOwnerEmail('THPRO2202@gmail.com'), true);
+  assert.equal(isOfficialOwnerEmail('other@gmail.com'), false);
+  assert.equal(isOfficialOwnerEmail(null), false);
 
   assert.equal(validatePassword('short1').ok, false);
   assert.equal(validatePassword('onlyletters').ok, false);

@@ -6,9 +6,11 @@ import {
   getJwtSecret,
   hashClientIp,
   hashPassword,
+  isOfficialOwnerEmail,
   recordFailedLoginAttempt,
   signJwt,
   validateDisplayName,
+  validateEmail,
   validatePassword,
   validateUsername,
   verifyPassword,
@@ -36,6 +38,17 @@ authRoutes.post('/register', async (c) => {
     return c.json({ error: passCheck.error }, 400);
   }
 
+  let email: string | null = null;
+  let emailNorm: string | null = null;
+  if (body.email !== undefined && body.email !== null && String(body.email).trim() !== '') {
+    const emailCheck = validateEmail(body.email);
+    if (!emailCheck.ok) {
+      return c.json({ error: emailCheck.error }, 400);
+    }
+    email = emailCheck.email;
+    emailNorm = emailCheck.normalized;
+  }
+
   let displayName = userCheck.username;
   if (body.displayName !== undefined) {
     const dnCheck = validateDisplayName(body.displayName);
@@ -47,12 +60,20 @@ authRoutes.post('/register', async (c) => {
 
   const preferredLang = body.preferredLang === 'en' ? 'en' : 'fa';
 
-  const existing = await c.env.DB
-    .prepare('SELECT id FROM users WHERE username_norm = ?')
-    .bind(userCheck.normalized)
-    .first<{ id: string }>();
+  const existing = emailNorm
+    ? await c.env.DB
+        .prepare('SELECT id, username_norm, email_norm FROM users WHERE username_norm = ? OR email_norm = ?')
+        .bind(userCheck.normalized, emailNorm)
+        .first<{ id: string; username_norm: string; email_norm: string | null }>()
+    : await c.env.DB
+        .prepare('SELECT id, username_norm, email_norm FROM users WHERE username_norm = ?')
+        .bind(userCheck.normalized)
+        .first<{ id: string; username_norm: string; email_norm: string | null }>();
 
   if (existing) {
+    if (emailNorm && existing.email_norm === emailNorm) {
+      return c.json({ error: 'Email is already registered.' }, 409);
+    }
     return c.json({ error: 'Username is already taken.' }, 409);
   }
 
@@ -60,13 +81,14 @@ authRoutes.post('/register', async (c) => {
   const userId = crypto.randomUUID();
   const { hashB64, saltB64 } = await hashPassword(passCheck.password);
 
+  // Public registration ALWAYS enforces role = 'player' (never accepts role from request body)
   await c.env.DB.batch([
     c.env.DB
       .prepare(
-        `INSERT INTO users (id, username, username_norm, password_hash, password_salt, session_version, created_at, last_login_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+        `INSERT INTO users (id, username, username_norm, email, email_norm, password_hash, password_salt, role, session_version, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'player', 1, ?, ?)`
       )
-      .bind(userId, userCheck.username, userCheck.normalized, hashB64, saltB64, nowMs, nowMs),
+      .bind(userId, userCheck.username, userCheck.normalized, email, emailNorm, hashB64, saltB64, nowMs, nowMs),
     c.env.DB
       .prepare(
         `INSERT INTO profiles (user_id, display_name, avatar_accent, bio, preferred_lang, created_at, updated_at)
@@ -97,9 +119,12 @@ authRoutes.post('/register', async (c) => {
       user: {
         id: userId,
         username: userCheck.username,
+        email,
         displayName,
         preferredLang,
         avatarAccent: 'cyan',
+        role: 'player',
+        isOwner: false,
       },
     },
     201
@@ -114,9 +139,33 @@ authRoutes.post('/login', async (c) => {
     return c.json({ error: 'Invalid JSON request body.' }, 400);
   }
 
-  const userCheck = validateUsername(body.username);
-  if (!userCheck.ok || typeof body.password !== 'string' || body.password.length === 0) {
-    return c.json({ error: 'Invalid username or password.' }, 400);
+  const rawIdentifier =
+    typeof body.email === 'string' && body.email.trim().length > 0
+      ? body.email
+      : typeof body.identifier === 'string' && body.identifier.trim().length > 0
+        ? body.identifier
+        : body.username;
+
+  if (typeof rawIdentifier !== 'string' || typeof body.password !== 'string' || body.password.length === 0) {
+    return c.json({ error: 'Invalid credentials.' }, 400);
+  }
+
+  const trimmedIdentifier = rawIdentifier.trim();
+  const usingEmail = trimmedIdentifier.includes('@');
+
+  let normalizedLookup = '';
+  if (usingEmail) {
+    const emailCheck = validateEmail(trimmedIdentifier);
+    if (!emailCheck.ok) {
+      return c.json({ error: 'Invalid username or password.' }, 400);
+    }
+    normalizedLookup = emailCheck.normalized;
+  } else {
+    const userCheck = validateUsername(trimmedIdentifier);
+    if (!userCheck.ok) {
+      return c.json({ error: 'Invalid username or password.' }, 400);
+    }
+    normalizedLookup = userCheck.normalized;
   }
 
   const clientIp =
@@ -124,7 +173,7 @@ authRoutes.post('/login', async (c) => {
     c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ??
     'unknown';
   const ipHash = await hashClientIp(clientIp);
-  const rateKeys = [`pair:${ipHash}:${userCheck.normalized}`];
+  const rateKeys = [`pair:${ipHash}:${normalizedLookup}`];
   const nowMs = Date.now();
 
   const rateDecision = await checkLoginRateLimit(c.env.DB, rateKeys, nowMs);
@@ -141,26 +190,31 @@ authRoutes.post('/login', async (c) => {
 
   const userRow = await c.env.DB
     .prepare(
-      `SELECT u.id, u.username, u.password_hash, u.password_salt, u.session_version,
+      `SELECT u.id, u.username, u.email, u.email_norm, u.password_hash, u.password_salt, u.session_version,
+              u.role, u.is_banned, u.ban_reason,
               p.display_name, p.avatar_accent, p.preferred_lang
        FROM users u
        JOIN profiles p ON p.user_id = u.id
-       WHERE u.username_norm = ?`
+       WHERE ${usingEmail ? 'u.email_norm = ?' : 'u.username_norm = ?'}`
     )
-    .bind(userCheck.normalized)
+    .bind(normalizedLookup)
     .first<{
       id: string;
       username: string;
+      email: string | null;
+      email_norm: string | null;
       password_hash: string;
       password_salt: string;
       session_version: number;
+      role: string;
+      is_banned: number;
+      ban_reason: string | null;
       display_name: string;
       avatar_accent: string;
       preferred_lang: string;
     }>();
 
   if (!userRow) {
-    // Perform dummy PBKDF2 work to reduce user-enumeration timing discrepancy
     await hashPassword(body.password);
     await recordFailedLoginAttempt(c.env.DB, rateKeys, nowMs);
     await recordUsageDelta(c.env.DB, { authOps: 1, d1Reads: 3, d1Writes: 2 }, nowMs);
@@ -176,6 +230,19 @@ authRoutes.post('/login', async (c) => {
     await recordFailedLoginAttempt(c.env.DB, rateKeys, nowMs);
     await recordUsageDelta(c.env.DB, { authOps: 1, d1Reads: 3, d1Writes: 2 }, nowMs);
     return c.json({ error: 'Invalid username or password.' }, 401);
+  }
+
+  if (userRow.is_banned === 1) {
+    await clearLoginRateLimit(c.env.DB, rateKeys);
+    await recordUsageDelta(c.env.DB, { authOps: 1, d1Reads: 3, d1Writes: 1 }, nowMs);
+    return c.json(
+      {
+        error: 'Account is suspended.',
+        banned: true,
+        banReason: userRow.ban_reason ?? null,
+      },
+      403
+    );
   }
 
   await clearLoginRateLimit(c.env.DB, rateKeys);
@@ -196,15 +263,20 @@ authRoutes.post('/login', async (c) => {
     nowMs
   );
 
+  const isOwner = userRow.role === 'admin' && isOfficialOwnerEmail(userRow.email_norm);
+
   return c.json({
     token,
     expiresAt: payload.exp * 1000,
     user: {
       id: userRow.id,
       username: userRow.username,
+      email: userRow.email,
       displayName: userRow.display_name,
       preferredLang: userRow.preferred_lang,
       avatarAccent: userRow.avatar_accent,
+      role: isOwner ? 'admin' : 'player',
+      isOwner,
     },
   });
 });
@@ -234,7 +306,7 @@ authRoutes.get('/me', requireAuth, async (c) => {
   const authUser = c.get('authUser');
   const row = await c.env.DB
     .prepare(
-      `SELECT u.id, u.username, u.created_at, u.last_login_at,
+      `SELECT u.id, u.username, u.email, u.email_norm, u.role, u.created_at, u.last_login_at,
               p.display_name, p.avatar_accent, p.bio, p.preferred_lang,
               s.matches_played, s.wins, s.kills, s.deaths, s.headshots, s.total_score
        FROM users u
@@ -246,6 +318,9 @@ authRoutes.get('/me', requireAuth, async (c) => {
     .first<{
       id: string;
       username: string;
+      email: string | null;
+      email_norm: string | null;
+      role: string;
       created_at: number;
       last_login_at: number | null;
       display_name: string;
@@ -266,10 +341,15 @@ authRoutes.get('/me', requireAuth, async (c) => {
 
   await recordUsageDelta(c.env.DB, { d1Reads: 3 });
 
+  const isOwner = row.role === 'admin' && isOfficialOwnerEmail(row.email_norm);
+
   return c.json({
     user: {
       id: row.id,
       username: row.username,
+      email: row.email,
+      role: isOwner ? 'admin' : 'player',
+      isOwner,
       displayName: row.display_name,
       avatarAccent: row.avatar_accent,
       bio: row.bio,
