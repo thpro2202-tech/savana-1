@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">ساوانا استرایک</string>
+    <string name="app_subtitle">پارکور و تیراندازی</string>
+    <string name="btn_play">شروع بازی</string>
+    <string name="btn_settings">تنظیمات</string>
+    <string name="btn_resume">ادامه بازی</string>
+    <string name="btn_restart">شروع مجدد</string>
+    <string name="btn_menu">منوی اصلی</string>
+    <string name="label_paused">توقف بازی</string>
+    <string name="desc_shoot">شلیک با تپانچه</string>
+    <string name="desc_aim">نشانه‌گیری با اپتیک</string>
+    <string name="desc_reload">تعویض خشاب</string>
+    <string name="desc_jump">پرش</string>
+    <string name="desc_slide">سر خوردن</string>
+    <string name="desc_sprint">دویدن</string>
+    <string name="desc_pause">توقف</string>
+</resources>

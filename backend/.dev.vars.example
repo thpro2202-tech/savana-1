@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local wrangler dev (never commit .dev.vars)
+# For production, set via: npx wrangler secret put JWT_SECRET
+JWT_SECRET=
+ALLOWED_ORIGINS=

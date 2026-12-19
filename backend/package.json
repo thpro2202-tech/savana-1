@@ -1,0 +1,29 @@
+{
+  "name": "savanna-strike-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Workers + D1 + SQLite Durable Objects backend for Savanna Strike FPS",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "typecheck": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply savanna-strike-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply savanna-strike-db --remote",
+    "test:unit": "tsx --test tests/unit.test.ts",
+    "test:integration": "tsx --test tests/integration.test.ts",
+    "test": "tsx --test tests/unit.test.ts tests/integration.test.ts",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "hono": "^4.7.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250214.0",
+    "@types/node": "^22.13.4",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "wrangler": "^3.109.2",
+    "ws": "^8.18.1"
+  }
+}

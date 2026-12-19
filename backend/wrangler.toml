@@ -1,0 +1,25 @@
+name = "savanna-strike-backend"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+workers_dev = true
+
+[vars]
+API_VERSION = "1.0.0"
+ENVIRONMENT = "development"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "savanna-strike-db"
+# Replace with the real D1 database_id from `npx wrangler d1 create savanna-strike-db` before remote deploy
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[durable_objects]
+bindings = [
+  { name = "GAME_ROOMS", class_name = "GameRoomDO" }
+]
+
+# SQLite-backed Durable Objects are required on the Cloudflare Workers Free Plan
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameRoomDO"]

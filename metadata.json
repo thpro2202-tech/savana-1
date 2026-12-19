@@ -1,0 +1,6 @@
+{
+  "name": "Savanna Strike",
+  "description": "Fast-paced 3D single-player mobile FPS focused on parkour movement and precision shooting with one modern pistol equipped with an optical reflex sight.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

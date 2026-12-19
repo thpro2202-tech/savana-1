@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Savanna Strike</string>
+    <string name="app_subtitle">PISTOL PARKOUR</string>
+    <string name="btn_play">PLAY</string>
+    <string name="btn_settings">SETTINGS</string>
+    <string name="btn_resume">RESUME</string>
+    <string name="btn_restart">RESET RUN</string>
+    <string name="btn_menu">MENU</string>
+    <string name="label_paused">PAUSED</string>
+    <string name="desc_shoot">Fire pistol</string>
+    <string name="desc_aim">Aim through optic</string>
+    <string name="desc_reload">Reload pistol</string>
+    <string name="desc_jump">Jump</string>
+    <string name="desc_slide">Slide</string>
+    <string name="desc_sprint">Sprint</string>
+    <string name="desc_pause">Pause</string>
+</resources>
