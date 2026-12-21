@@ -1,83 +1,43 @@
-name: Build Debug APK
+
+name: Build Android APK
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: Build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Show versions used by project
-        run: |
-          grep distributionUrl gradle/wrapper/gradle-wrapper.properties
-          grep -n "signingConfig" app/build.gradle.kts || true
-
-      - name: Set up JDK 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - name: Accept Android licenses (preinstalled SDK)
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Grant Gradle Permission
+        run: chmod +x ./gradlew
 
-      - name: Remove debugConfig signing (as AI Studio README says)
-        run: |
-          sed -i '/signingConfig = signingConfigs.getByName("debugConfig")/d' app/build.gradle.kts
-          echo "--- remaining signingConfig lines ---"
-          grep -n "signingConfig" app/build.gradle.kts || echo "none"
-
-      - name: Fallback debug keystore (harmless if unused)
-        run: |
-          keytool -genkeypair -v \
-            -keystore "$GITHUB_WORKSPACE/debug.keystore" \
-            -storepass android -keypass android \
-            -alias androiddebugkey \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-
-      - name: Create .env from secret (optional)
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          if [ -n "$GEMINI_API_KEY" ]; then
-            echo "GEMINI_API_KEY=$GEMINI_API_KEY" > .env
-            echo ".env created from secret"
-          else
-            echo "No GEMINI_API_KEY secret - building without it"
-          fi
-
-      - name: Create google-services.json from secret (optional)
-        env:
-          GOOGLE_SERVICES_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_B64" ]; then
-            echo "$GOOGLE_SERVICES_B64" | base64 -d > app/google-services.json
-            echo "google-services.json created from secret"
-          else
-            echo "No GOOGLE_SERVICES_JSON_B64 secret - skipping"
-          fi
-
-      - name: Build debug APK
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace --no-daemon
-
-      - name: List APKs
-        run: find . -name "*.apk" -not -path "*/node_modules/*"
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: savanna-strike-debug-apk
+          name: Savana-1-APK
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 14
