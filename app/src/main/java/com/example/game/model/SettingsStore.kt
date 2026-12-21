@@ -35,6 +35,7 @@ class SettingsStore(context: Context) {
       autoSprint = prefs.getBoolean("auto_sprint", false),
       invertY = prefs.getBoolean("invert_y", false),
       hapticsEnabled = prefs.getBoolean("haptics", true),
+      aimAssistEnabled = prefs.getBoolean("aim_assist_enabled", true),
     )
   }
 
@@ -59,6 +60,7 @@ class SettingsStore(context: Context) {
       .putBoolean("auto_sprint", settings.autoSprint)
       .putBoolean("invert_y", settings.invertY)
       .putBoolean("haptics", settings.hapticsEnabled)
+      .putBoolean("aim_assist_enabled", settings.aimAssistEnabled)
       .apply()
   }
 }

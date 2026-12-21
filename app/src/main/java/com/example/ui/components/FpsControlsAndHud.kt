@@ -154,35 +154,52 @@ fun MinimalCrosshairOverlay(hud: HudSnapshot, modifier: Modifier = Modifier) {
       )
     } else {
       // Hipfire crosshair fades out smoothly as ADS engages
-      val armAlpha = (1f - hud.adsBlend * 1.15f).coerceIn(0f, 1f) * 0.88f
+      val locked = hud.isAimLocked
+      val baseColor = if (locked) SavannaAmber else BoneWhite
+      val armAlpha = (1f - hud.adsBlend * 1.15f).coerceIn(0f, 1f) * (if (locked) 0.96f else 0.88f)
       if (armAlpha > 0.04f) {
-        val gap = hud.spreadPx.dp.toPx() * 0.48f
+        val gap = hud.spreadPx.dp.toPx() * (if (locked) 0.38f else 0.48f)
         val arm = 6.dp.toPx()
-        drawLine(BoneWhite.copy(alpha = armAlpha), Offset(cx - gap - arm, cy), Offset(cx - gap, cy), 1.8.dp.toPx(), StrokeCap.Round)
-        drawLine(BoneWhite.copy(alpha = armAlpha), Offset(cx + gap, cy), Offset(cx + gap + arm, cy), 1.8.dp.toPx(), StrokeCap.Round)
-        drawLine(BoneWhite.copy(alpha = armAlpha), Offset(cx, cy - gap - arm), Offset(cx, cy - gap), 1.8.dp.toPx(), StrokeCap.Round)
-        drawLine(BoneWhite.copy(alpha = armAlpha), Offset(cx, cy + gap), Offset(cx, cy + gap + arm), 1.8.dp.toPx(), StrokeCap.Round)
-        drawCircle(BoneWhite.copy(alpha = armAlpha), radius = 1.8.dp.toPx(), center = Offset(cx, cy))
+        drawLine(baseColor.copy(alpha = armAlpha), Offset(cx - gap - arm, cy), Offset(cx - gap, cy), 1.8.dp.toPx(), StrokeCap.Round)
+        drawLine(baseColor.copy(alpha = armAlpha), Offset(cx + gap, cy), Offset(cx + gap + arm, cy), 1.8.dp.toPx(), StrokeCap.Round)
+        drawLine(baseColor.copy(alpha = armAlpha), Offset(cx, cy - gap - arm), Offset(cx, cy - gap), 1.8.dp.toPx(), StrokeCap.Round)
+        drawLine(baseColor.copy(alpha = armAlpha), Offset(cx, cy + gap), Offset(cx, cy + gap + arm), 1.8.dp.toPx(), StrokeCap.Round)
+        drawCircle(baseColor.copy(alpha = armAlpha), radius = if (locked) 2.4.dp.toPx() else 1.8.dp.toPx(), center = Offset(cx, cy))
       }
 
       // Optical sight scope reticle fades in cleanly during hold-to-ADS and hides on release
       val scopeAlpha = ((hud.adsBlend - 0.12f) / 0.65f).coerceIn(0f, 1f)
       if (scopeAlpha > 0.02f) {
+        val scopeCol = if (locked) HeadshotGold else SavannaAmber
         val ringR = (30f - hud.adsBlend * 4f).dp.toPx()
         drawCircle(
-          color = SavannaAmber.copy(alpha = scopeAlpha * 0.45f),
+          color = scopeCol.copy(alpha = scopeAlpha * (if (locked) 0.82f else 0.45f)),
           radius = ringR,
           center = Offset(cx, cy),
-          style = Stroke(width = 1.4.dp.toPx()),
+          style = Stroke(width = if (locked) 2.0.dp.toPx() else 1.4.dp.toPx()),
         )
         val innerGap = 7.dp.toPx()
         val tickLen = 9.dp.toPx()
-        val tickColor = SavannaAmber.copy(alpha = scopeAlpha * 0.82f)
+        val tickColor = scopeCol.copy(alpha = scopeAlpha * 0.88f)
         drawLine(tickColor, Offset(cx - innerGap - tickLen, cy), Offset(cx - innerGap, cy), 1.4.dp.toPx(), StrokeCap.Round)
         drawLine(tickColor, Offset(cx + innerGap, cy), Offset(cx + innerGap + tickLen, cy), 1.4.dp.toPx(), StrokeCap.Round)
         drawLine(tickColor, Offset(cx, cy - innerGap - tickLen), Offset(cx, cy - innerGap), 1.4.dp.toPx(), StrokeCap.Round)
         drawLine(tickColor, Offset(cx, cy + innerGap), Offset(cx, cy + innerGap + tickLen), 1.4.dp.toPx(), StrokeCap.Round)
-        drawCircle(SavannaAmber.copy(alpha = scopeAlpha), radius = 2.6.dp.toPx(), center = Offset(cx, cy))
+        drawCircle(scopeCol.copy(alpha = scopeAlpha), radius = 2.6.dp.toPx(), center = Offset(cx, cy))
+      }
+
+      // Subtle lock-on diamond brackets confirming sticky target lock
+      if (locked) {
+        val br = 16.dp.toPx()
+        val bl = 5.dp.toPx()
+        val bCol = HeadshotGold.copy(alpha = 0.86f)
+        val bStroke = 1.8.dp.toPx()
+        for (sx in listOf(-1f, 1f)) {
+          for (sy in listOf(-1f, 1f)) {
+            drawLine(bCol, Offset(cx + sx * br, cy + sy * br), Offset(cx + sx * (br - bl), cy + sy * br), bStroke, StrokeCap.Round)
+            drawLine(bCol, Offset(cx + sx * br, cy + sy * br), Offset(cx + sx * br, cy + sy * (br - bl)), bStroke, StrokeCap.Round)
+          }
+        }
       }
     }
 

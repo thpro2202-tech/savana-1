@@ -219,6 +219,11 @@ class GameSimulation(
   private var domTickAccum: Float = 0f
   @Volatile var onExtremeMatchComplete: ((ExtremeMatchResult) -> Unit)? = null
 
+  // Sticky Aim Assist Lock state (locks onto enemy until pulled out of aim, eliminated, or occluded)
+  internal var lockedEnemyId: Int = -1
+  internal var lockedRemoteId: String? = null
+  internal var isAimLocked: Boolean = false
+
   // Automatic respawn & brief spawn protection (Shooter mode)
   var playerRespawnTimer = 0f
   var deathAnimBlend = 0f
@@ -513,6 +518,7 @@ class GameSimulation(
     recoilKick = 0f
     recoilPitchAccum = 0f
     recoilYawAccum = 0f
+    clearAimLock()
     magAmmo = effectiveMagSize
     val ext = activeExtremeMode
     reserveAmmo = when (ext) {
@@ -768,6 +774,7 @@ class GameSimulation(
     shootController.onCancel()
     adsActive = false
     isTargeted = false
+    clearAimLock()
     remotePlayers.clear()
     multiplayerEventsQueue = null
     clearEnemyProjectiles()
@@ -1361,6 +1368,43 @@ class GameSimulation(
     publishSnapshot(60)
   }
 
+  private fun clearAimLock() {
+    lockedEnemyId = -1
+    lockedRemoteId = null
+    isAimLocked = false
+  }
+
+  private fun wrapAngleDeg(angle: Float): Float {
+    var a = angle
+    while (a > 180f) a -= 360f
+    while (a < -180f) a += 360f
+    return a
+  }
+
+  private fun hasLineOfSight(camX: Float, camY: Float, camZ: Float, tx: Float, ty: Float, tz: Float): Boolean {
+    val dx = tx - camX
+    val dy = ty - camY
+    val dz = tz - camZ
+    val dist = sqrt(dx * dx + dy * dy + dz * dz)
+    if (dist < 0.05f) return true
+    val hitDist = map.raycastWorld(camX, camY, camZ, dx / dist, dy / dist, dz / dist, dist)
+    return hitDist >= dist - 0.55f
+  }
+
+  private fun computeTargetAngles(
+    camX: Float, camY: Float, camZ: Float,
+    tx: Float, ty: Float, tz: Float,
+  ): Triple<Float, Float, Float> {
+    val dx = tx - camX
+    val dy = ty - camY
+    val dz = tz - camZ
+    val horiz = sqrt(dx * dx + dz * dz).coerceAtLeast(0.01f)
+    val tYaw = atan2(-dx, -dz) * (180f / PI.toFloat())
+    val tPitch = atan2(dy, horiz) * (180f / PI.toFloat())
+    val angDist = sqrt(wrapAngleDeg(tYaw - yawDeg).let { it * it } + (tPitch - pitchDeg).let { it * it })
+    return Triple(tYaw, tPitch, angDist)
+  }
+
   private fun updateLook(dt: Float) {
     val dYaw: Float; val dPitch: Float
     synchronized(inputLock) {
@@ -1370,8 +1414,21 @@ class GameSimulation(
     val adsScale = Math3D.lerp(1f, settings.adsSensitivity, adsBlend)
     val sens = settings.lookSensitivity * adsScale * 0.23f
     val ySign = if (settings.invertY) -1f else 1f
-    yawDeg -= dYaw * sens
-    pitchDeg = Math3D.clamp(pitchDeg - dPitch * sens * ySign, -84f, 84f)
+    val rawYawDelta = -dYaw * sens
+    val rawPitchDelta = -dPitch * sens * ySign
+    val rawSwipeMag = sqrt(rawYawDelta * rawYawDelta + rawPitchDelta * rawPitchDelta)
+
+    // Smooth sticky aim-assist dampening: stays gently glued on target while allowing deliberate pull-away
+    val canAssist = settings.aimAssistEnabled &&
+      (mode == GameMode.SHOOTER || mode == GameMode.MULTIPLAYER) &&
+      phase == GamePhase.PLAYING
+    val damp = if (canAssist && isAimLocked && rawSwipeMag < AIM_BREAK_SWIPE_DEG) {
+      Math3D.lerp(0.54f, 0.40f, adsBlend)
+    } else {
+      1f
+    }
+    yawDeg += rawYawDelta * damp
+    pitchDeg = Math3D.clamp(pitchDeg + rawPitchDelta * damp, -84f, 84f)
 
     // Snappy pistol recoil recovery
     val recF = Math3D.smoothFactor(12f, dt)
@@ -1381,6 +1438,134 @@ class GameSimulation(
     yawDeg += dRY
     recoilPitchAccum -= dRP
     recoilYawAccum -= dRY
+
+    if (!canAssist) {
+      clearAimLock()
+      return
+    }
+
+    computeCameraEye(tmpCamEye)
+    val camX = tmpCamEye.x
+    val camY = tmpCamEye.y
+    val camZ = tmpCamEye.z
+    val acquireBase = Math3D.lerp(AIM_ACQUIRE_HIP_DEG, AIM_ACQUIRE_ADS_DEG, adsBlend)
+    val disengageBase = Math3D.lerp(AIM_HOLD_HIP_DEG, AIM_HOLD_ADS_DEG, adsBlend)
+
+    var targetYaw = yawDeg
+    var targetPitch = pitchDeg
+    var targetAng = Float.MAX_VALUE
+    var foundTarget = false
+
+    if (mode == GameMode.SHOOTER) {
+      // 1. Validate existing lock first so aim stays glued to the SAME enemy until it leaves aim / dies / hides
+      if (lockedEnemyId >= 0) {
+        val e = enemies.firstOrNull { it.id == lockedEnemyId }
+        if (e != null && e.alive && e.teamId != 0) {
+          val s = e.scaleMult
+          val chestY = e.y + 1.12f * s
+          val headY = e.y + 1.48f * s
+          val dx = e.x - camX; val dz = e.z - camZ
+          val dist = sqrt(dx * dx + dz * dz)
+          if (dist <= AIM_LOCK_MAX_RANGE && hasLineOfSight(camX, camY, camZ, e.x, chestY, e.z)) {
+            val (cYaw, cPitch, cAng) = computeTargetAngles(camX, camY, camZ, e.x, chestY, e.z)
+            val (hYaw, hPitch, hAng) = computeTargetAngles(camX, camY, camZ, e.x, headY, e.z)
+            val bestAng = minOf(cAng, hAng)
+            val closeBonus = (1f - (dist / 14f).coerceIn(0f, 1f)) * 4.5f
+            if (bestAng <= disengageBase + closeBonus) {
+              // Favor head if player's reticle is closer to head, otherwise upper chest
+              if (hAng + 0.6f < cAng) {
+                targetYaw = hYaw; targetPitch = hPitch; targetAng = hAng
+              } else {
+                targetYaw = cYaw; targetPitch = cPitch; targetAng = cAng
+              }
+              foundTarget = true
+            }
+          }
+        }
+        if (!foundTarget) {
+          clearAimLock()
+        }
+      }
+
+      // 2. If unlocked, acquire best visible enemy inside the acquire cone
+      if (!foundTarget) {
+        var bestId = -1
+        for (e in enemies) {
+          if (!e.alive || e.teamId == 0) continue
+          val s = e.scaleMult
+          val chestY = e.y + 1.12f * s
+          val headY = e.y + 1.48f * s
+          val dx = e.x - camX; val dz = e.z - camZ
+          val dist = sqrt(dx * dx + dz * dz)
+          if (dist > AIM_LOCK_MAX_RANGE) continue
+          val (cYaw, cPitch, cAng) = computeTargetAngles(camX, camY, camZ, e.x, chestY, e.z)
+          val (hYaw, hPitch, hAng) = computeTargetAngles(camX, camY, camZ, e.x, headY, e.z)
+          val ang = minOf(cAng, hAng)
+          val closeBonus = (1f - (dist / 14f).coerceIn(0f, 1f)) * 3.8f
+          if (ang <= acquireBase + closeBonus && ang < targetAng && hasLineOfSight(camX, camY, camZ, e.x, chestY, e.z)) {
+            targetAng = ang
+            bestId = e.id
+            if (hAng + 0.6f < cAng) {
+              targetYaw = hYaw; targetPitch = hPitch
+            } else {
+              targetYaw = cYaw; targetPitch = cPitch
+            }
+            foundTarget = true
+          }
+        }
+        if (foundTarget) {
+          lockedEnemyId = bestId
+          isAimLocked = true
+        }
+      }
+    } else if (mode == GameMode.MULTIPLAYER) {
+      if (lockedRemoteId != null) {
+        val rp = remotePlayers.firstOrNull { it.userId == lockedRemoteId }
+        if (rp != null && rp.alive) {
+          val chestY = rp.bodyCenterY
+          val dx = rp.x - camX; val dz = rp.z - camZ
+          val dist = sqrt(dx * dx + dz * dz)
+          if (dist <= AIM_LOCK_MAX_RANGE && hasLineOfSight(camX, camY, camZ, rp.x, chestY, rp.z)) {
+            val (cYaw, cPitch, cAng) = computeTargetAngles(camX, camY, camZ, rp.x, chestY, rp.z)
+            if (cAng <= disengageBase) {
+              targetYaw = cYaw; targetPitch = cPitch; targetAng = cAng
+              foundTarget = true
+            }
+          }
+        }
+        if (!foundTarget) clearAimLock()
+      }
+      if (!foundTarget) {
+        var bestRemoteId: String? = null
+        for (rp in remotePlayers) {
+          if (!rp.alive) continue
+          val dx = rp.x - camX; val dz = rp.z - camZ
+          val dist = sqrt(dx * dx + dz * dz)
+          if (dist > AIM_LOCK_MAX_RANGE) continue
+          val (cYaw, cPitch, cAng) = computeTargetAngles(camX, camY, camZ, rp.x, rp.bodyCenterY, rp.z)
+          if (cAng <= acquireBase && cAng < targetAng && hasLineOfSight(camX, camY, camZ, rp.x, rp.bodyCenterY, rp.z)) {
+            targetAng = cAng
+            bestRemoteId = rp.userId
+            targetYaw = cYaw; targetPitch = cPitch
+            foundTarget = true
+          }
+        }
+        if (foundTarget) {
+          lockedRemoteId = bestRemoteId
+          isAimLocked = true
+        }
+      }
+    }
+
+    // 3. Apply smooth sticky tracking unless the player is actively flicking away to break lock
+    if (foundTarget && rawSwipeMag < AIM_BREAK_SWIPE_DEG) {
+      val trackSharpness = Math3D.lerp(16f, 24f, adsBlend)
+      val f = Math3D.smoothFactor(trackSharpness, dt)
+      val errYaw = wrapAngleDeg(targetYaw - yawDeg)
+      val errPitch = targetPitch - pitchDeg
+      yawDeg += errYaw * f
+      pitchDeg = Math3D.clamp(pitchDeg + errPitch * f, -84f, 84f)
+    }
   }
 
   private fun updatePlayerMovement(dt: Float) {
@@ -2192,6 +2377,7 @@ class GameSimulation(
         minimapDots = dots,
         activeWeather = activeWeather,
         activeTimeOfDay = activeTod,
+        isAimLocked = isAimLocked,
       )
   }
 
@@ -2212,5 +2398,11 @@ class GameSimulation(
   companion object {
     const val PLAYER_RESPAWN_DELAY_SEC = 2.0f
     const val SPAWN_PROTECTION_SEC = 1.0f
+    const val AIM_ACQUIRE_HIP_DEG = 8.5f
+    const val AIM_ACQUIRE_ADS_DEG = 10.5f
+    const val AIM_HOLD_HIP_DEG = 15.5f
+    const val AIM_HOLD_ADS_DEG = 18.5f
+    const val AIM_BREAK_SWIPE_DEG = 3.2f
+    const val AIM_LOCK_MAX_RANGE = 75f
   }
 }

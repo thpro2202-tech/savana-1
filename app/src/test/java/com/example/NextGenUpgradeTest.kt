@@ -187,4 +187,52 @@ class NextGenUpgradeTest {
     composeRule.onNodeWithTag("weather_rain").assertExists()
     composeRule.onNodeWithTag("tod_night").assertExists()
   }
+
+  @Test
+  fun aimAssistLocksOntoEnemyTracksAndReleasesWhenLeavingAim() {
+    val sim = createSim()
+    sim.startShooterMode()
+    sim.playerX = 0f
+    sim.playerY = 0f
+    sim.playerZ = 15f
+    sim.yawDeg = 0f
+    sim.pitchDeg = 0f
+    val enemy = sim.enemies.first()
+    enemy.alive = true
+    enemy.teamId = 1
+    enemy.x = 0.8f
+    enemy.y = 0f
+    enemy.z = 5f
+
+    // Enemy is inside acquire cone -> should lock and pull yaw slightly toward enemy
+    sim.update(0.05f, 60)
+    assertTrue("Expected aim lock onto nearby enemy in crosshair", sim.isAimLocked)
+    assertEquals(enemy.id, sim.lockedEnemyId)
+
+    // Move enemy slightly sideways within hold cone -> should remain locked and track
+    enemy.x = 2.0f
+    sim.update(0.05f, 60)
+    assertTrue("Expected aim lock to persist while enemy stays in aim cone", sim.isAimLocked)
+    assertEquals(enemy.id, sim.lockedEnemyId)
+
+    // Pull player aim far away -> should cleanly unlock
+    sim.yawDeg = 75f
+    sim.update(0.05f, 60)
+    assertTrue("Expected aim lock to release after aim leaves enemy", !sim.isAimLocked)
+
+    // Re-lock and eliminate enemy -> should immediately unlock
+    sim.yawDeg = 0f
+    enemy.x = 0f
+    sim.update(0.05f, 60)
+    assertTrue(sim.isAimLocked)
+    enemy.alive = false
+    sim.update(0.05f, 60)
+    assertTrue("Expected aim lock to release when enemy dies", !sim.isAimLocked)
+
+    // Disable aim assist -> should never lock
+    enemy.alive = true
+    sim.applySettings(sim.settings.copy(aimAssistEnabled = false))
+    sim.update(0.05f, 60)
+    assertTrue("Expected no aim lock when aimAssistEnabled is false", !sim.isAimLocked)
+  }
 }

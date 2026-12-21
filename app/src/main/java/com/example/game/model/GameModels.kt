@@ -288,6 +288,7 @@ data class GameSettings(
   val autoSprint: Boolean = false,
   val invertY: Boolean = false,
   val hapticsEnabled: Boolean = true,
+  val aimAssistEnabled: Boolean = true,
 ) {
   fun withPreset(preset: GraphicsPreset): GameSettings = when (preset) {
     GraphicsPreset.LOW -> copy(
@@ -394,4 +395,5 @@ data class HudSnapshot(
   val minimapDots: List<HudMinimapDot> = emptyList(),
   val activeWeather: WeatherType = WeatherType.CLEAR,
   val activeTimeOfDay: TimeOfDayPreset = TimeOfDayPreset.GOLDEN_HOUR,
+  val isAimLocked: Boolean = false,
 )

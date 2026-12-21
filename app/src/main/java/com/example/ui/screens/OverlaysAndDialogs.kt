@@ -788,6 +788,10 @@ fun SettingsDialog(
 
           HorizontalDivider(color = TacticalBorder.copy(alpha = 0.45f))
 
+          ToggleSetting(
+            label = if (isFa) "قفل خودکار روی دشمن (ایم‌اسیست)" else "AIM ASSIST LOCK",
+            checked = settings.aimAssistEnabled,
+          ) { onChange(settings.copy(aimAssistEnabled = it)) }
           ToggleSetting(strings.showFpsLabel, settings.showFps) { onChange(settings.copy(showFps = it)) }
           ToggleSetting(strings.parkourTimerLabel, settings.showParkourTimer) { onChange(settings.copy(showParkourTimer = it)) }
           ToggleSetting(strings.invertYLabel, settings.invertY) { onChange(settings.copy(invertY = it)) }
