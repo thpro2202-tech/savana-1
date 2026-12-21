@@ -7,8 +7,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Find Gradle project
         id: find
@@ -21,23 +23,46 @@ jobs:
       - name: Show versions used by project
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
-          cat gradle/wrapper/gradle-wrapper.properties | grep distributionUrl
+          grep distributionUrl gradle/wrapper/gradle-wrapper.properties
           grep -rEn "com.android.tools.build|com.android.application|kotlin|compileSdk|targetSdk|minSdk|JavaVersion|jvmTarget" \
             --include=*.gradle --include=*.kts --include=*.toml . | head -40
-          cat local.properties 2>/dev/null || true
 
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17          # فقط اگر نسخه‌ی AGP/Gradle با ۱۷ سازگار باشد (پایین را ببین)
+          java-version: 17
 
       - name: Accept Android licenses (preinstalled SDK)
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME/cmdline-tools" || true
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Generate debug keystore
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$GITHUB_WORKSPACE/debug.keystore" \
+              -storepass android -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ls -l "$GITHUB_WORKSPACE/debug.keystore"
+
+      - name: Create google-services.json from secret (optional)
+        env:
+          GOOGLE_SERVICES_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_B64" ]; then
+            echo "$GOOGLE_SERVICES_B64" | base64 -d > app/google-services.json
+            echo "google-services.json created from secret"
+          else
+            echo "No GOOGLE_SERVICES_JSON_B64 secret set - skipping"
+          fi
 
       - name: Build debug APK
         working-directory: ${{ steps.find.outputs.dir }}
@@ -48,7 +73,8 @@ jobs:
       - name: List APKs
         run: find . -name "*.apk" -not -path "*/node_modules/*"
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: savanna-strike-debug-apk
           path: "**/build/outputs/apk/debug/*.apk"
