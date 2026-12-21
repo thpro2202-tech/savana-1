@@ -12,20 +12,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Find Gradle project
-        id: find
-        run: |
-          G=$(find . -name gradlew -not -path "*/node_modules/*" | head -n1)
-          echo "gradlew found: $G"
-          [ -n "$G" ] || { echo "::error::gradlew not found"; exit 1; }
-          echo "dir=$(dirname "$G")" >> "$GITHUB_OUTPUT"
-
       - name: Show versions used by project
-        working-directory: ${{ steps.find.outputs.dir }}
         run: |
           grep distributionUrl gradle/wrapper/gradle-wrapper.properties
-          grep -rEn "com.android.tools.build|com.android.application|kotlin|compileSdk|targetSdk|minSdk|JavaVersion|jvmTarget" \
-            --include=*.gradle --include=*.kts --include=*.toml . | head -40
+          grep -n "signingConfig" app/build.gradle.kts || true
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -35,23 +25,36 @@ jobs:
 
       - name: Accept Android licenses (preinstalled SDK)
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Generate debug keystore
+      - name: Remove debugConfig signing (as AI Studio README says)
         run: |
-          if [ ! -f "$GITHUB_WORKSPACE/debug.keystore" ]; then
-            keytool -genkeypair -v \
-              -keystore "$GITHUB_WORKSPACE/debug.keystore" \
-              -storepass android -keypass android \
-              -alias androiddebugkey \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+          sed -i '/signingConfig = signingConfigs.getByName("debugConfig")/d' app/build.gradle.kts
+          echo "--- remaining signingConfig lines ---"
+          grep -n "signingConfig" app/build.gradle.kts || echo "none"
+
+      - name: Fallback debug keystore (harmless if unused)
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/debug.keystore" \
+            -storepass android -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Create .env from secret (optional)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            echo "GEMINI_API_KEY=$GEMINI_API_KEY" > .env
+            echo ".env created from secret"
+          else
+            echo "No GEMINI_API_KEY secret - building without it"
           fi
-          ls -l "$GITHUB_WORKSPACE/debug.keystore"
 
       - name: Create google-services.json from secret (optional)
         env:
@@ -61,11 +64,10 @@ jobs:
             echo "$GOOGLE_SERVICES_B64" | base64 -d > app/google-services.json
             echo "google-services.json created from secret"
           else
-            echo "No GOOGLE_SERVICES_JSON_B64 secret set - skipping"
+            echo "No GOOGLE_SERVICES_JSON_B64 secret - skipping"
           fi
 
       - name: Build debug APK
-        working-directory: ${{ steps.find.outputs.dir }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace --no-daemon
@@ -77,5 +79,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: savanna-strike-debug-apk
-          path: "**/build/outputs/apk/debug/*.apk"
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
