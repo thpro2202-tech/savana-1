@@ -79,6 +79,8 @@ data class AuthUserDto(
   val displayName: String,
   val preferredLang: String = "fa",
   val avatarAccent: String = "cyan",
+  val role: String = "player",
+  val isOwner: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
@@ -124,6 +126,8 @@ data class MeUserDto(
   val avatarAccent: String = "cyan",
   val bio: String = "",
   val preferredLang: String = "fa",
+  val role: String = "player",
+  val isOwner: Boolean = false,
   val createdAt: Long = 0L,
   val lastLoginAt: Long? = null,
 )

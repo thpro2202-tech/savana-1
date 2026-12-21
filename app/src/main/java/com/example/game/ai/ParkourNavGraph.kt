@@ -33,21 +33,108 @@ data class NavEdge(
  * and low-clearance slide tunnels (1.42m clearance).
  */
 class ParkourNavGraph {
-  val nodes: List<NavNode>
-  val adjacency: Array<List<NavEdge>>
+  var nodes: List<NavNode> = emptyList()
+    private set
+  var adjacency: Array<List<NavEdge>> = emptyArray()
+    private set
 
   // Pre-allocated scratch buffers for zero-GC pathfinding on Android
-  private val gScore: FloatArray
-  private val fScore: FloatArray
-  private val cameFrom: IntArray
-  private val cameEdge: Array<NavEdge?>
-  private val closed: BooleanArray
-  private val inOpen: BooleanArray
+  private var gScore = FloatArray(0)
+  private var fScore = FloatArray(0)
+  private var cameFrom = IntArray(0)
+  private var cameEdge: Array<NavEdge?> = emptyArray()
+  private var closed = BooleanArray(0)
+  private var inOpen = BooleanArray(0)
 
   // Safe spawn anchors across elevated rooftops and flanks (away from player spawn Z=21)
-  val enemySpawnNodes: IntArray
+  var enemySpawnNodes: IntArray = intArrayOf(0)
+    private set
 
   init {
+    buildDefaultGraph()
+  }
+
+  fun resetToDefault() {
+    buildDefaultGraph()
+  }
+
+  fun replaceFromRemote(
+    remote: com.example.game.content.RemoteNavGraphDto?,
+    fallbackSpawn: com.example.game.engine.Vec3,
+    halfW: Float,
+    halfL: Float,
+  ) {
+    if (remote == null || remote.nodes.isEmpty()) {
+      val list = ArrayList<NavNode>(5)
+      val xOff = (halfW * 0.45f).coerceIn(4f, 14f)
+      val zOff = (halfL * 0.45f).coerceIn(4f, 14f)
+      val y = fallbackSpawn.y
+      list.add(NavNode(0, (-xOff).coerceIn(-halfW + 2f, halfW - 2f), y, (-zOff).coerceIn(-halfL + 2f, halfL - 2f), "nw", false))
+      list.add(NavNode(1, (xOff).coerceIn(-halfW + 2f, halfW - 2f), y, (-zOff).coerceIn(-halfL + 2f, halfL - 2f), "ne", false))
+      list.add(NavNode(2, 0f, y, 0f, "mid", false))
+      list.add(NavNode(3, (-xOff).coerceIn(-halfW + 2f, halfW - 2f), y, (zOff * 0.5f).coerceIn(-halfL + 2f, halfL - 2f), "sw", false))
+      list.add(NavNode(4, (xOff).coerceIn(-halfW + 2f, halfW - 2f), y, (zOff * 0.5f).coerceIn(-halfL + 2f, halfL - 2f), "se", false))
+
+      val adj = Array(list.size) { ArrayList<NavEdge>(4) }
+      fun link(a: Int, b: Int) {
+        val na = list[a]; val nb = list[b]
+        val d = sqrt((na.x - nb.x) * (na.x - nb.x) + (na.y - nb.y) * (na.y - nb.y) + (na.z - nb.z) * (na.z - nb.z))
+        adj[a].add(NavEdge(a, b, NavMoveType.RUN, d, 0f))
+        adj[b].add(NavEdge(b, a, NavMoveType.RUN, d, 0f))
+      }
+      link(0, 1); link(0, 2); link(1, 2); link(2, 3); link(2, 4); link(3, 4)
+      commitGraph(list, adj, intArrayOf(0, 1))
+      return
+    }
+
+    val builtNodes = remote.nodes.mapIndexed { idx, rn ->
+      NavNode(
+        id = idx,
+        x = rn.x.coerceIn(-halfW + 1f, halfW - 1f),
+        y = rn.y,
+        z = rn.z.coerceIn(-halfL + 1f, halfL - 1f),
+        zone = rn.zone.ifBlank { "node_$idx" },
+        elevated = rn.y > 0.8f,
+      )
+    }
+    val adj = Array(builtNodes.size) { ArrayList<NavEdge>(4) }
+    for (re in remote.edges) {
+      if (re.from !in builtNodes.indices || re.to !in builtNodes.indices || re.from == re.to) continue
+      val move = runCatching { NavMoveType.valueOf(re.move) }.getOrDefault(NavMoveType.RUN)
+      val na = builtNodes[re.from]
+      val nb = builtNodes[re.to]
+      val d = sqrt((na.x - nb.x) * (na.x - nb.x) + (na.y - nb.y) * (na.y - nb.y) + (na.z - nb.z) * (na.z - nb.z))
+      val cost = d * re.weightMult.coerceIn(0.4f, 4.0f)
+      adj[re.from].add(NavEdge(re.from, re.to, move, cost, re.jumpPeakExtraY.coerceIn(0f, 3.5f)))
+    }
+    val validSpawns = remote.enemySpawnNodes.filter { it in builtNodes.indices }.distinct()
+    val spawns = if (validSpawns.isNotEmpty()) {
+      validSpawns.toIntArray()
+    } else {
+      val elev = builtNodes.filter { it.elevated }.map { it.id }
+      if (elev.isNotEmpty()) elev.take(4).toIntArray() else intArrayOf(0)
+    }
+    commitGraph(builtNodes, adj, spawns)
+  }
+
+  private fun commitGraph(
+    builtNodes: List<NavNode>,
+    adj: Array<ArrayList<NavEdge>>,
+    spawns: IntArray,
+  ) {
+    nodes = builtNodes
+    enemySpawnNodes = if (spawns.isNotEmpty()) spawns else intArrayOf(0)
+    adjacency = Array(builtNodes.size) { adj[it] }
+    val count = builtNodes.size
+    gScore = FloatArray(count)
+    fScore = FloatArray(count)
+    cameFrom = IntArray(count)
+    cameEdge = arrayOfNulls(count)
+    closed = BooleanArray(count)
+    inOpen = BooleanArray(count)
+  }
+
+  private fun buildDefaultGraph() {
     val list = ArrayList<NavNode>(32)
     fun n(x: Float, y: Float, z: Float, zone: String): Int {
       val id = list.size
@@ -99,12 +186,9 @@ class ParkourNavGraph {
     // ---- Southwest stepping barrier ----
     val swStep = n(-10.8f, 1.4f, 10.3f, "sw_step")               // 35
 
-    nodes = list
-    enemySpawnNodes = intArrayOf(cRoofE, cRoofW, eGalleryN, wRoof2N, wRoof3, eBlock2)
-
-    val adj = Array(nodes.size) { ArrayList<NavEdge>(6) }
+    val adj = Array(list.size) { ArrayList<NavEdge>(6) }
     fun dist(a: Int, b: Int): Float {
-      val na = nodes[a]; val nb = nodes[b]
+      val na = list[a]; val nb = list[b]
       val dx = na.x - nb.x; val dy = na.y - nb.y; val dz = na.z - nb.z
       return sqrt(dx * dx + dy * dy + dz * dz)
     }
@@ -205,14 +289,11 @@ class ParkourNavGraph {
     addBi(eFlankBlock, cTun1South, NavMoveType.RUN, 1.15f)
     addEdge(eFlankBlock, cMidJumpE, NavMoveType.DROP, 1.0f)
 
-    adjacency = Array(nodes.size) { adj[it] }
-    val count = nodes.size
-    gScore = FloatArray(count)
-    fScore = FloatArray(count)
-    cameFrom = IntArray(count)
-    cameEdge = arrayOfNulls(count)
-    closed = BooleanArray(count)
-    inOpen = BooleanArray(count)
+    commitGraph(
+      list,
+      adj,
+      intArrayOf(cRoofE, cRoofW, eGalleryN, wRoof2N, wRoof3, eBlock2),
+    )
   }
 
   /**

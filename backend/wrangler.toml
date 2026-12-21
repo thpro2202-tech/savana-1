@@ -23,3 +23,10 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameRoomDO"]
+
+# Optional Cloudflare R2 bucket for larger CMS assets (10 GB/mo free tier, requires R2 enabled on Cloudflare account).
+# When omitted, small validated CMS assets (<= 750 KB raw / <= 1,000,000 Base64 bytes per D1 row, <= 512 KB JSON maps)
+# are stored safely in D1 well below D1's ~2 MB row limit.
+# [[r2_buckets]]
+# binding = "R2_ASSETS"
+# bucket_name = "savanna-strike-assets"

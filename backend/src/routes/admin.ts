@@ -3,10 +3,12 @@ import { rateLimitAdminApi, requireAdmin, requireAuth } from '../middleware/auth
 import { isOfficialOwnerEmail, validateRoomCode } from '../security';
 import type { AppVariables, Env } from '../types';
 import { getFreeTierUsageSnapshot, recordUsageDelta } from '../usage';
+import adminContentRoutes from './adminContent';
 
 const adminRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 adminRoutes.use('*', requireAuth, requireAdmin, rateLimitAdminApi);
+adminRoutes.route('/content', adminContentRoutes);
 
 function sanitizeText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';

@@ -28,39 +28,60 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.game.audio.SoundEngine
 import com.example.game.engine.FpsRenderer
 import com.example.game.engine.GameSimulation
-import com.example.game.i18n.LocalStrings
 import com.example.game.model.GameMode
 import com.example.game.model.GamePhase
+import com.example.game.model.GameSettings
 import com.example.game.model.HudSnapshot
 import com.example.game.model.SettingsStore
-import com.example.game.network.AuthSessionState
 import com.example.game.network.OnlineViewModel
+import com.example.game.offline.LocalSaveStore
+import com.example.game.offline.OfflineCatalog
+import com.example.game.offline.OfflineProgressionManager
+import com.example.game.offline.PurchaseResult
+import com.example.game.offline.RewardSummary
+import com.example.game.offline.ShooterMissionDef
 import com.example.game.tutorial.TutorialHighlight
 import com.example.game.tutorial.TutorialStepInfo
 import com.example.game.tutorial.TutorialTracker
 import com.example.game.world.ParkourArenaMap
-import com.example.ui.screens.AuthAndProfileDialog
+import com.example.ui.screens.AchievementsScreen
 import com.example.ui.screens.CourseCompleteOverlay
 import com.example.ui.screens.DefeatedOverlay
 import com.example.ui.screens.ErrorOverlay
 import com.example.ui.screens.HudOverlay
-import com.example.ui.screens.LeaderboardDialog
 import com.example.ui.screens.LoadingOverlay
 import com.example.ui.screens.MainMenuScreen
 import com.example.ui.screens.MatchResultsOverlay
-import com.example.ui.screens.MultiplayerHubOverlay
+import com.example.ui.screens.MissionCompleteOverlay
 import com.example.ui.screens.NetworkDiagnosticsDialog
+import com.example.ui.screens.OfflineSplashScreen
+import com.example.ui.screens.ParkourCourseSelectScreen
 import com.example.ui.screens.ParkourHudOverlay
 import com.example.ui.screens.PauseOverlay
+import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.SettingsDialog
+import com.example.ui.screens.ShooterMissionSelectScreen
+import com.example.ui.screens.ShopScreen
 import com.example.ui.screens.TutorialCompleteOverlay
 import com.example.ui.screens.TutorialPromptOverlay
-import com.example.ui.screens.WelcomeIntroOverlay
 import com.example.ui.theme.SavannaStrikeTheme
 import kotlinx.coroutines.delay
 
+private enum class MenuRoute {
+  HOME,
+  MISSION_SELECT,
+  COURSE_SELECT,
+  EXTREME_MODES,
+  SHOP,
+  INVENTORY,
+  PROFILE,
+  ACHIEVEMENTS,
+}
+
 class MainActivity : ComponentActivity() {
   private lateinit var settingsStore: SettingsStore
+  private lateinit var saveStore: LocalSaveStore
+  private lateinit var progressionManager: OfflineProgressionManager
   private lateinit var soundEngine: SoundEngine
   private lateinit var sim: GameSimulation
   private var glView: GLSurfaceView? = null
@@ -72,19 +93,30 @@ class MainActivity : ComponentActivity() {
     hideSystemBars()
 
     settingsStore = SettingsStore(this)
+    saveStore = LocalSaveStore(this)
+    progressionManager = OfflineProgressionManager(saveStore)
+
     soundEngine = SoundEngine(this).also {
       val s = settingsStore.load()
       it.masterVolume = s.masterVolume
       it.muted = s.muted
+      it.musicVolume = s.musicVolume
+      it.musicMuted = s.musicMuted
       it.hapticsEnabled = s.hapticsEnabled
       it.warmup()
+      it.setAmbientEnabled(true)
     }
-    sim = GameSimulation(ParkourArenaMap(), soundEngine, settingsStore)
+
+    sim = GameSimulation(ParkourArenaMap(), soundEngine, settingsStore).also {
+      it.activeCosmetics = progressionManager.activeCosmetics
+    }
 
     setContent {
       val onlineViewModel: OnlineViewModel = viewModel()
       GameRoot(
         sim = sim,
+        progressionManager = progressionManager,
+        soundEngine = soundEngine,
         onlineViewModel = onlineViewModel,
         onAttachGlView = { glView = it },
       )
@@ -105,11 +137,12 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    soundEngine.setAmbientEnabled(true)
     glView?.onResume()
   }
 
   override fun onPause() {
-    // Only pause offline solo modes; keep live multiplayer simulation ticking when paused/resuming briefly
+    soundEngine.setAmbientEnabled(false)
     if (sim.mode != GameMode.MULTIPLAYER) {
       sim.setPaused(true)
     }
@@ -139,17 +172,23 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun GameRoot(
   sim: GameSimulation,
+  progressionManager: OfflineProgressionManager,
+  soundEngine: SoundEngine,
   onlineViewModel: OnlineViewModel,
   onAttachGlView: (GLSurfaceView) -> Unit,
 ) {
+  var showSplash by remember { mutableStateOf(true) }
+  var menuRoute by remember { mutableStateOf(MenuRoute.HOME) }
   var hud by remember { mutableStateOf(HudSnapshot()) }
   var settings by remember { mutableStateOf(sim.settings) }
   var showSettings by remember { mutableStateOf(false) }
-  var showAccountDialog by remember { mutableStateOf(false) }
-  var showLeaderboardDialog by remember { mutableStateOf(false) }
   var showDiagnosticsDialog by remember { mutableStateOf(false) }
-  var showMultiplayerHub by remember { mutableStateOf(false) }
-  var uploadedCourseRunKey by remember { mutableStateOf<String?>(null) }
+  var pendingReward by remember { mutableStateOf<RewardSummary?>(null) }
+  var pendingExtremeResult by remember { mutableStateOf<com.example.game.modes.ExtremeMatchResult?>(null) }
+  var lastExtremeMode by remember { mutableStateOf<com.example.game.modes.ExtremeGameMode?>(null) }
+  var lastExtremeMap by remember { mutableStateOf(com.example.game.world.ArenaMapId.DESERT_OUTPOST) }
+  var lastMission by remember { mutableStateOf<ShooterMissionDef?>(null) }
+  var lastCourseId by remember { mutableStateOf(OfflineCatalog.parkourCourses.first().id) }
 
   val tutorialTracker = remember { TutorialTracker() }
   var tutorialStep by remember { mutableStateOf<TutorialStepInfo?>(null) }
@@ -158,35 +197,48 @@ private fun GameRoot(
   var glError by remember { mutableStateOf<String?>(null) }
   var glResetKey by remember { mutableIntStateOf(0) }
 
-  val authSession by onlineViewModel.authSession.collectAsStateWithLifecycle()
+  val save by progressionManager.state.collectAsStateWithLifecycle()
+  val cosmetics by progressionManager.cosmetics.collectAsStateWithLifecycle()
+
+  // Optional diagnostics state (never fetched automatically on startup)
   val connectivityStatus by onlineViewModel.connectivityStatus.collectAsStateWithLifecycle()
-  val leaderboard by onlineViewModel.leaderboard.collectAsStateWithLifecycle()
-  val matchHistory by onlineViewModel.matchHistory.collectAsStateWithLifecycle()
   val usageSnapshot by onlineViewModel.usageSnapshot.collectAsStateWithLifecycle()
-  val rooms by onlineViewModel.rooms.collectAsStateWithLifecycle()
-  val roomState by onlineViewModel.roomState.collectAsStateWithLifecycle()
   val socketState by onlineViewModel.socketState.collectAsStateWithLifecycle()
   val pingMs by onlineViewModel.pingMs.collectAsStateWithLifecycle()
   val matchReport by onlineViewModel.matchReport.collectAsStateWithLifecycle()
-  val isOnlineLoading by onlineViewModel.isLoading.collectAsStateWithLifecycle()
-  val uiMessage by onlineViewModel.uiMessage.collectAsStateWithLifecycle()
-  val socketError by onlineViewModel.socketError.collectAsStateWithLifecycle()
   val customServerUrl by onlineViewModel.customServerUrl.collectAsStateWithLifecycle()
 
-  fun updateSettings(next: com.example.game.model.GameSettings, syncCloud: Boolean = true) {
-    settings = next
-    sim.applySettings(next)
-    if (syncCloud) {
-      onlineViewModel.onLocalProgressChanged(next)
+  // Keep 3D simulation cosmetics strictly in sync with equipped offline shop items
+  LaunchedEffect(cosmetics) {
+    sim.activeCosmetics = cosmetics
+  }
+
+  // Bind simulation callbacks to local offline progression (zero network dependency)
+  LaunchedEffect(sim, progressionManager) {
+    sim.onCombatStat = { killAdded, headshot, targetHit ->
+      progressionManager.recordCombatStat(killAdded, headshot, targetHit)
+    }
+    sim.onMissionComplete = { missionId, elapsedSec, kills, targets ->
+      val summary = progressionManager.completeShooterMission(missionId, elapsedSec, kills, targets)
+      pendingReward = summary
+      soundEngine.playVictory()
+    }
+    sim.onCourseComplete = { courseId, elapsedSec ->
+      val summary = progressionManager.completeParkourCourse(courseId, elapsedSec)
+      pendingReward = summary
+      soundEngine.playVictory()
+    }
+    sim.onExtremeMatchComplete = { raw ->
+      val updated = progressionManager.recordExtremeMatchResult(raw)
+      pendingExtremeResult = updated
     }
   }
 
-  LaunchedEffect(sim, onlineViewModel) {
-    onlineViewModel.bindSimulation(sim)
-    onlineViewModel.restoreAndSync(settings) { merged ->
-      settings = merged
-      sim.applySettings(merged)
-    }
+  fun updateSettings(next: GameSettings) {
+    settings = next
+    sim.applySettings(next)
+    soundEngine.musicVolume = next.musicVolume
+    soundEngine.musicMuted = next.musicMuted
   }
 
   fun markTutorialCompleted(mode: GameMode?) {
@@ -206,9 +258,23 @@ private fun GameRoot(
     tutorialCompleteMode = if (tutorialTracker.isCompletedModalVisible) tutorialTracker.completedMode else null
   }
 
-  fun launchShooter(forceTutorial: Boolean = false) {
+  fun launchMission(mission: ShooterMissionDef) {
+    soundEngine.playUiClick()
     showSettings = false
-    showMultiplayerHub = false
+    pendingReward = null
+    lastMission = mission
+    menuRoute = MenuRoute.HOME
+    tutorialTracker.clear()
+    syncTutorialState()
+    sim.startShooterMission(mission)
+  }
+
+  fun launchFreePlayShooter(forceTutorial: Boolean = false) {
+    soundEngine.playUiClick()
+    showSettings = false
+    pendingReward = null
+    lastMission = null
+    menuRoute = MenuRoute.HOME
     if (forceTutorial || !settings.shooterTutorialCompleted) {
       tutorialTracker.start(GameMode.SHOOTER)
     } else {
@@ -218,17 +284,19 @@ private fun GameRoot(
     sim.startShooterMode()
   }
 
-  fun launchParkour(forceTutorial: Boolean = false) {
+  fun launchParkourCourse(courseId: String, forceTutorial: Boolean = false) {
+    soundEngine.playUiClick()
     showSettings = false
-    showMultiplayerHub = false
-    uploadedCourseRunKey = null
+    pendingReward = null
+    lastCourseId = courseId
+    menuRoute = MenuRoute.HOME
     if (forceTutorial || !settings.parkourTutorialCompleted) {
       tutorialTracker.start(GameMode.PARKOUR)
     } else {
       tutorialTracker.clear()
     }
     syncTutorialState()
-    sim.startParkourMode()
+    sim.startParkourCourse(courseId)
   }
 
   LaunchedEffect(sim) {
@@ -241,13 +309,7 @@ private fun GameRoot(
           tutorialTracker.clear()
           syncTutorialState()
         }
-        val runKey = "${snap.courseTimeSec}:${snap.checkpointIndex}"
-        if (uploadedCourseRunKey != runKey && snap.courseTimeSec > 0.5f) {
-          uploadedCourseRunKey = runKey
-          val updated = sim.settings
-          settings = updated
-          onlineViewModel.onParkourCourseCompleted(snap.courseTimeSec, snap.checkpointIndex, updated)
-        }
+        settings = sim.settings
       } else if (snap.phase == GamePhase.PLAYING && snap.mode != GameMode.MULTIPLAYER) {
         val finished = tutorialTracker.onHudSnapshot(snap)
         if (finished != null) {
@@ -261,36 +323,34 @@ private fun GameRoot(
   }
 
   BackHandler(
-    enabled = hud.phase == GamePhase.PLAYING ||
-      showSettings ||
-      showAccountDialog ||
-      showLeaderboardDialog ||
-      showDiagnosticsDialog ||
-      showMultiplayerHub ||
-      tutorialCompleteMode != null,
+    enabled = !showSplash && (
+      hud.phase == GamePhase.PLAYING ||
+        showSettings ||
+        showDiagnosticsDialog ||
+        tutorialCompleteMode != null ||
+        (hud.phase == GamePhase.MENU && menuRoute != MenuRoute.HOME)
+      ),
   ) {
     when {
       showSettings -> showSettings = false
-      showAccountDialog -> { onlineViewModel.clearMessage(); showAccountDialog = false }
-      showLeaderboardDialog -> { onlineViewModel.clearMessage(); showLeaderboardDialog = false }
       showDiagnosticsDialog -> { onlineViewModel.clearMessage(); showDiagnosticsDialog = false }
-      showMultiplayerHub && hud.phase == GamePhase.MENU -> {
-        onlineViewModel.leaveRoom()
-        showMultiplayerHub = false
-      }
       tutorialCompleteMode != null -> {
         tutorialTracker.dismissComplete()
         syncTutorialState()
         sim.setPaused(false)
       }
+      hud.phase == GamePhase.MENU && menuRoute != MenuRoute.HOME -> menuRoute = MenuRoute.HOME
       hud.phase == GamePhase.PLAYING -> sim.setPaused(true)
     }
   }
 
   val activeHighlight = tutorialStep?.highlight ?: TutorialHighlight.NONE
 
-  SavannaStrikeTheme(language = settings.language) {
-    val strings = LocalStrings.current
+  SavannaStrikeTheme(
+    language = settings.language,
+    accentRgb = cosmetics.themeAccentRgb,
+    secondaryRgb = cosmetics.themeSecondaryRgb,
+  ) {
     Box(modifier = Modifier.fillMaxSize()) {
       key(glResetKey) {
         AndroidView(
@@ -314,370 +374,458 @@ private fun GameRoot(
         )
       }
 
-    when (hud.phase) {
-      GamePhase.MENU -> {
-        if (!settings.welcomeShown) {
-          WelcomeIntroOverlay(
-            onStartTutorial = {
-              updateSettings(settings.copy(welcomeShown = true))
-              launchShooter(forceTutorial = true)
-            },
-            onSkip = {
-              updateSettings(settings.copy(welcomeShown = true))
-            },
-          )
-        } else {
-          MainMenuScreen(
-            selectedDifficulty = settings.difficulty,
-            onSelectDifficulty = { diff ->
-              updateSettings(settings.copy(difficulty = diff))
-            },
-            onStartShooter = { launchShooter(forceTutorial = false) },
-            onStartParkour = { launchParkour(forceTutorial = false) },
-            onOpenSettings = { showSettings = true },
-            authUser = (authSession as? AuthSessionState.Authenticated)?.user,
-            connectivityStatus = connectivityStatus,
-            onStartOnlineMultiplayer = {
-              onlineViewModel.clearMessage()
-              onlineViewModel.refreshConnectivity()
-              showMultiplayerHub = true
-            },
-            onOpenAccount = {
-              onlineViewModel.clearMessage()
-              showAccountDialog = true
-            },
-            onOpenLeaderboard = {
-              onlineViewModel.clearMessage()
-              showLeaderboardDialog = true
-            },
-            onOpenDiagnostics = {
-              onlineViewModel.clearMessage()
-              onlineViewModel.refreshConnectivity()
-              onlineViewModel.loadUsageSnapshot()
-              showDiagnosticsDialog = true
-            },
-          )
-        }
-      }
-      GamePhase.PLAYING -> {
-        if (hud.mode == GameMode.PARKOUR) {
-          ParkourHudOverlay(
-            hud = hud,
-            settings = settings,
-            onMove = { mx, my ->
-              sim.moveX = mx; sim.moveY = my
-              val done = tutorialTracker.onMove(mx, my)
-              if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-              syncTutorialState()
-            },
-            onLookDelta = { dx, dy -> sim.addLookDelta(dx, dy) },
-            onJump = {
-              sim.triggerJump()
-              val done = tutorialTracker.onJump()
-              if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-              syncTutorialState()
-            },
-            onSlide = {
-              sim.triggerSlide()
-              val done = tutorialTracker.onSlide()
-              if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-              syncTutorialState()
-            },
-            onRespawnCheckpoint = { sim.respawnAtCheckpoint() },
-            onPause = { sim.setPaused(true) },
-            tutorialHighlight = activeHighlight,
-          )
-        } else {
-          HudOverlay(
-            hud = hud,
-            settings = settings,
-            onMove = { mx, my ->
-              sim.moveX = mx; sim.moveY = my
-              if (hud.mode != GameMode.MULTIPLAYER) {
-                val done = tutorialTracker.onMove(mx, my)
-                if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-                syncTutorialState()
+      if (showSplash) {
+        OfflineSplashScreen(onFinished = { showSplash = false })
+      } else {
+        when (hud.phase) {
+          GamePhase.MENU -> {
+            when (menuRoute) {
+              MenuRoute.HOME -> {
+                MainMenuScreen(
+                  selectedDifficulty = settings.difficulty,
+                  onSelectDifficulty = { diff ->
+                    updateSettings(settings.copy(difficulty = diff))
+                  },
+                  onStartShooter = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.MISSION_SELECT
+                  },
+                  onStartParkour = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.COURSE_SELECT
+                  },
+                  onOpenSettings = {
+                    soundEngine.playUiClick()
+                    showSettings = true
+                  },
+                  save = save,
+                  unclaimedAchievements = progressionManager.unclaimedAchievementsCount(save),
+                  onOpenShop = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.SHOP
+                  },
+                  onOpenInventory = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.INVENTORY
+                  },
+                  onOpenProfile = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.PROFILE
+                  },
+                  onOpenAchievements = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.ACHIEVEMENTS
+                  },
+                  onOpenExtremeModes = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.EXTREME_MODES
+                  },
+                  showOnlineStatusPill = false,
+                  offlineHubMode = true,
+                )
               }
-            },
-            onLookDelta = { dx, dy -> sim.addLookDelta(dx, dy) },
-            onShootDown = { id -> sim.onShootDown(id) },
-            onShootUp = { id ->
-              sim.onShootUp(id)
-              if (hud.mode != GameMode.MULTIPLAYER) {
-                val done = tutorialTracker.onShootReleased()
-                if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-                syncTutorialState()
+              MenuRoute.EXTREME_MODES -> {
+                com.example.ui.screens.ExtremeModeHubScreen(
+                  settings = settings,
+                  onUpdateSettings = { updateSettings(it) },
+                  onLaunch = { mode, mapId ->
+                    soundEngine.playUiClick()
+                    lastExtremeMode = mode
+                    lastExtremeMap = mapId
+                    pendingExtremeResult = null
+                    tutorialTracker.clear()
+                    syncTutorialState()
+                    sim.startExtremeMode(mode, mapId)
+                  },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
               }
-            },
-            onShootCancel = { id ->
-              if (id != null) sim.onShootCancel(id) else sim.onShootCancel()
-            },
-            onReload = {
-              sim.triggerReload()
-              if (hud.mode != GameMode.MULTIPLAYER) {
-                val done = tutorialTracker.onReload()
-                if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-                syncTutorialState()
+              MenuRoute.MISSION_SELECT -> {
+                ShooterMissionSelectScreen(
+                  save = save,
+                  onStartMission = { mission -> launchMission(mission) },
+                  onStartFreePlay = { launchFreePlayShooter(forceTutorial = false) },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
               }
-            },
-            onJump = {
-              sim.triggerJump()
-              if (hud.mode != GameMode.MULTIPLAYER) {
-                val done = tutorialTracker.onJump()
-                if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-                syncTutorialState()
+              MenuRoute.COURSE_SELECT -> {
+                ParkourCourseSelectScreen(
+                  save = save,
+                  onStartCourse = { course -> launchParkourCourse(course.id, forceTutorial = false) },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
               }
-            },
-            onSlide = {
-              sim.triggerSlide()
-              if (hud.mode != GameMode.MULTIPLAYER) {
-                val done = tutorialTracker.onSlide()
-                if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
-                syncTutorialState()
+              MenuRoute.SHOP -> {
+                ShopScreen(
+                  save = save,
+                  inventoryOnly = false,
+                  onBuyItem = { itemId ->
+                    val res = progressionManager.buyItem(itemId)
+                    if (res is PurchaseResult.Success) {
+                      soundEngine.playPurchase()
+                    } else {
+                      soundEngine.playUiClick()
+                    }
+                    res
+                  },
+                  onEquipItem = { itemId ->
+                    soundEngine.playUiClick()
+                    progressionManager.equipItem(itemId)
+                  },
+                  onToggleMode = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.INVENTORY
+                  },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
               }
-            },
-            onPause = { sim.setPaused(true) },
-            tutorialHighlight = activeHighlight,
-            pingMs = pingMs,
-            socketState = socketState,
-            roomPlayers = roomState.players,
-          )
-        }
-
-        if (hud.mode != GameMode.MULTIPLAYER) {
-          tutorialStep?.let { step ->
-            if (step.mode == hud.mode) {
-              TutorialPromptOverlay(
-                step = step,
-                onSkip = {
-                  markTutorialCompleted(tutorialTracker.skip())
+              MenuRoute.INVENTORY -> {
+                ShopScreen(
+                  save = save,
+                  inventoryOnly = true,
+                  onBuyItem = { itemId -> progressionManager.buyItem(itemId) },
+                  onEquipItem = { itemId ->
+                    soundEngine.playUiClick()
+                    progressionManager.equipItem(itemId)
+                  },
+                  onToggleMode = {
+                    soundEngine.playUiClick()
+                    menuRoute = MenuRoute.SHOP
+                  },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
+              }
+              MenuRoute.PROFILE -> {
+                ProfileScreen(
+                  save = save,
+                  onSaveNickname = { raw ->
+                    soundEngine.playUiClick()
+                    progressionManager.updateNickname(raw)
+                  },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
+              }
+              MenuRoute.ACHIEVEMENTS -> {
+                AchievementsScreen(
+                  save = save,
+                  progressOf = { def -> progressionManager.achievementProgress(def, save) },
+                  onClaim = { achId ->
+                    if (progressionManager.claimAchievement(achId)) {
+                      soundEngine.playPurchase()
+                    }
+                  },
+                  onBack = { menuRoute = MenuRoute.HOME },
+                )
+              }
+            }
+          }
+          GamePhase.PLAYING -> {
+            if (hud.mode == GameMode.PARKOUR) {
+              ParkourHudOverlay(
+                hud = hud,
+                settings = settings,
+                onMove = { mx, my ->
+                  sim.moveX = mx; sim.moveY = my
+                  val done = tutorialTracker.onMove(mx, my)
+                  if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
                   syncTutorialState()
                 },
-                onNext = {
-                  val done = tutorialTracker.next()
-                  if (done != null) {
-                    markTutorialCompleted(done)
-                    sim.setPaused(true)
-                  }
+                onLookDelta = { dx, dy -> sim.addLookDelta(dx, dy) },
+                onJump = {
+                  sim.triggerJump()
+                  val done = tutorialTracker.onJump()
+                  if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
                   syncTutorialState()
+                },
+                onSlide = {
+                  sim.triggerSlide()
+                  val done = tutorialTracker.onSlide()
+                  if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
+                  syncTutorialState()
+                },
+                onRespawnCheckpoint = { sim.respawnAtCheckpoint() },
+                onPause = { sim.setPaused(true) },
+                tutorialHighlight = activeHighlight,
+              )
+            } else {
+              HudOverlay(
+                hud = hud,
+                settings = settings,
+                onMove = { mx, my ->
+                  sim.moveX = mx; sim.moveY = my
+                  if (hud.mode != GameMode.MULTIPLAYER) {
+                    val done = tutorialTracker.onMove(mx, my)
+                    if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
+                    syncTutorialState()
+                  }
+                },
+                onLookDelta = { dx, dy -> sim.addLookDelta(dx, dy) },
+                onShootDown = { id -> sim.onShootDown(id) },
+                onShootUp = { id ->
+                  sim.onShootUp(id)
+                  if (hud.mode != GameMode.MULTIPLAYER) {
+                    val done = tutorialTracker.onShootReleased()
+                    if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
+                    syncTutorialState()
+                  }
+                },
+                onShootCancel = { id ->
+                  if (id != null) sim.onShootCancel(id) else sim.onShootCancel()
+                },
+                onReload = {
+                  sim.triggerReload()
+                  if (hud.mode != GameMode.MULTIPLAYER) {
+                    val done = tutorialTracker.onReload()
+                    if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
+                    syncTutorialState()
+                  }
+                },
+                onJump = {
+                  sim.triggerJump()
+                  if (hud.mode != GameMode.MULTIPLAYER) {
+                    val done = tutorialTracker.onJump()
+                    if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
+                    syncTutorialState()
+                  }
+                },
+                onSlide = {
+                  sim.triggerSlide()
+                  if (hud.mode != GameMode.MULTIPLAYER) {
+                    val done = tutorialTracker.onSlide()
+                    if (done != null) { markTutorialCompleted(done); sim.setPaused(true) }
+                    syncTutorialState()
+                  }
+                },
+                onPause = { sim.setPaused(true) },
+                tutorialHighlight = activeHighlight,
+                onSwitchWeapon = { sim.cycleTrainingWeapon() },
+              )
+            }
+
+            if (hud.mode != GameMode.MULTIPLAYER) {
+              tutorialStep?.let { step ->
+                if (step.mode == hud.mode) {
+                  TutorialPromptOverlay(
+                    step = step,
+                    onSkip = {
+                      markTutorialCompleted(tutorialTracker.skip())
+                      syncTutorialState()
+                    },
+                    onNext = {
+                      val done = tutorialTracker.next()
+                      if (done != null) {
+                        markTutorialCompleted(done)
+                        sim.setPaused(true)
+                      }
+                      syncTutorialState()
+                    },
+                  )
+                }
+              }
+            }
+          }
+          GamePhase.PAUSED -> {
+            if (tutorialCompleteMode == null) {
+              PauseOverlay(
+                onResume = { sim.setPaused(false) },
+                onRestart = {
+                  pendingReward = null
+                  val activeM = lastMission
+                  if (hud.mode == GameMode.SHOOTER && activeM != null) {
+                    sim.startShooterMission(activeM)
+                  } else if (hud.mode == GameMode.PARKOUR) {
+                    sim.startParkourCourse(lastCourseId)
+                  } else {
+                    sim.startRun()
+                  }
+                },
+                onOpenSettings = { showSettings = true },
+                onMainMenu = {
+                  tutorialTracker.clear()
+                  syncTutorialState()
+                  pendingReward = null
+                  menuRoute = MenuRoute.HOME
+                  sim.returnToMenu()
+                },
+                showRestart = hud.mode != GameMode.MULTIPLAYER,
+              )
+            }
+          }
+          GamePhase.DEFEATED -> {
+            DefeatedOverlay(
+              selectedDifficulty = settings.difficulty,
+              enemiesDefeated = hud.enemiesDefeated,
+              respawnRemainingSec = hud.playerRespawnRemainingSec,
+              respawnDurationSec = hud.playerRespawnDurationSec,
+            )
+          }
+          GamePhase.MISSION_COMPLETE -> {
+            val currentIdx = OfflineCatalog.shooterMissions.indexOfFirst { it.id == lastMission?.id }
+            val nextMission = if (currentIdx >= 0 && currentIdx + 1 < OfflineCatalog.shooterMissions.size) {
+              OfflineCatalog.shooterMissions[currentIdx + 1]
+            } else {
+              null
+            }
+            MissionCompleteOverlay(
+              reward = pendingReward,
+              hasNextMission = nextMission != null,
+              onNextMission = {
+                if (nextMission != null) {
+                  launchMission(nextMission)
+                } else {
+                  menuRoute = MenuRoute.MISSION_SELECT
+                  sim.returnToMenu()
+                }
+              },
+              onReplay = {
+                lastMission?.let { launchMission(it) } ?: launchFreePlayShooter()
+              },
+              onMainMenu = {
+                pendingReward = null
+                menuRoute = MenuRoute.HOME
+                sim.returnToMenu()
+              },
+            )
+          }
+          GamePhase.COURSE_COMPLETE -> {
+            CourseCompleteOverlay(
+              courseTimeSec = hud.courseTimeSec,
+              bestTimeSec = hud.bestCourseTimeSec,
+              isNewBest = hud.isNewBestTime,
+              reward = pendingReward,
+              onPlayAgain = { launchParkourCourse(lastCourseId) },
+              onMainMenu = {
+                tutorialTracker.clear()
+                syncTutorialState()
+                pendingReward = null
+                menuRoute = MenuRoute.HOME
+                sim.returnToMenu()
+              },
+            )
+          }
+          GamePhase.MATCH_ENDED -> {
+            val extRes = pendingExtremeResult
+            if (extRes != null) {
+              com.example.ui.screens.ExtremeMatchResultsOverlay(
+                result = extRes,
+                onPlayAgain = {
+                  pendingExtremeResult = null
+                  val m = lastExtremeMode ?: extRes.mode
+                  sim.startExtremeMode(m, lastExtremeMap)
+                },
+                onModeHub = {
+                  pendingExtremeResult = null
+                  menuRoute = MenuRoute.EXTREME_MODES
+                  sim.returnToMenu()
+                },
+                onMainMenu = {
+                  pendingExtremeResult = null
+                  menuRoute = MenuRoute.HOME
+                  sim.returnToMenu()
+                },
+              )
+            } else {
+              MatchResultsOverlay(
+                report = matchReport,
+                onBackToLobby = {
+                  onlineViewModel.returnFromMatchToLobby()
+                  sim.returnToMenu()
+                },
+                onExitToMenu = {
+                  onlineViewModel.exitMatchToMenu()
+                  menuRoute = MenuRoute.HOME
+                  sim.returnToMenu()
                 },
               )
             }
           }
         }
       }
-      GamePhase.PAUSED -> {
-        if (tutorialCompleteMode == null) {
-          PauseOverlay(
-            onResume = { sim.setPaused(false) },
-            onRestart = { sim.startRun() },
-            onOpenSettings = { showSettings = true },
-            onMainMenu = {
-              tutorialTracker.clear()
-              syncTutorialState()
-              if (hud.mode == GameMode.MULTIPLAYER) {
-                onlineViewModel.exitMatchToMenu()
-                showMultiplayerHub = false
-              } else {
-                sim.returnToMenu()
-              }
-            },
-            showRestart = hud.mode != GameMode.MULTIPLAYER,
-          )
-        }
-      }
-      GamePhase.DEFEATED -> {
-        DefeatedOverlay(
-          selectedDifficulty = settings.difficulty,
-          enemiesDefeated = hud.enemiesDefeated,
-          respawnRemainingSec = hud.playerRespawnRemainingSec,
-          respawnDurationSec = hud.playerRespawnDurationSec,
-        )
-      }
-      GamePhase.COURSE_COMPLETE -> {
-        CourseCompleteOverlay(
-          courseTimeSec = hud.courseTimeSec,
-          bestTimeSec = hud.bestCourseTimeSec,
-          isNewBest = hud.isNewBestTime,
-          onPlayAgain = {
-            uploadedCourseRunKey = null
-            sim.startParkourMode()
+
+      tutorialCompleteMode?.let { completed ->
+        TutorialCompleteOverlay(
+          completedMode = completed,
+          showTryParkourTutorial = completed == GameMode.SHOOTER && !settings.parkourTutorialCompleted,
+          onPlayMode = {
+            tutorialTracker.dismissComplete()
+            syncTutorialState()
+            sim.setPaused(false)
+          },
+          onTryOtherTutorial = {
+            tutorialTracker.dismissComplete()
+            syncTutorialState()
+            launchParkourCourse(OfflineCatalog.parkourCourses.first().id, forceTutorial = true)
           },
           onMainMenu = {
-            tutorialTracker.clear()
+            tutorialTracker.dismissComplete()
             syncTutorialState()
             sim.returnToMenu()
           },
         )
       }
-      GamePhase.MATCH_ENDED -> {
-        MatchResultsOverlay(
-          report = matchReport,
-          onBackToLobby = {
-            onlineViewModel.returnFromMatchToLobby()
-            showMultiplayerHub = true
-          },
-          onExitToMenu = {
-            onlineViewModel.exitMatchToMenu()
-            showMultiplayerHub = false
+
+      if (!showSplash && !glReady && glError == null) {
+        LoadingOverlay()
+      }
+
+      glError?.let { err ->
+        ErrorOverlay(
+          errorDetail = err,
+          onRetry = {
+            glError = null
+            glReady = false
+            glResetKey++
           },
         )
       }
-    }
 
-    if (showMultiplayerHub && hud.phase == GamePhase.MENU) {
-      MultiplayerHubOverlay(
-        authSession = authSession,
-        connectivityStatus = connectivityStatus,
-        rooms = rooms,
-        roomState = roomState,
-        socketState = socketState,
-        pingMs = pingMs,
-        isLoading = isOnlineLoading,
-        errorMessage = socketError ?: uiMessage,
-        onRefreshRooms = { onlineViewModel.refreshRooms() },
-        onCreateRoom = { title, maxP, isPub, kills -> onlineViewModel.createRoom(title, maxP, isPub, kills) },
-        onJoinRoom = { code -> onlineViewModel.joinRoom(code) },
-        onToggleReady = { onlineViewModel.toggleReady() },
-        onStartMatch = { onlineViewModel.startMatch() },
-        onLeaveRoom = { onlineViewModel.leaveRoom() },
-        onOpenAuth = {
-          onlineViewModel.clearMessage()
-          showAccountDialog = true
-        },
-        onOpenDiagnostics = {
-          onlineViewModel.clearMessage()
-          onlineViewModel.refreshConnectivity()
-          onlineViewModel.loadUsageSnapshot()
-          showDiagnosticsDialog = true
-        },
-        onPlayOfflineShooter = { launchShooter(forceTutorial = false) },
-        onClose = {
-          onlineViewModel.leaveRoom()
-          showMultiplayerHub = false
-        },
-      )
-    }
-
-    tutorialCompleteMode?.let { completed ->
-      TutorialCompleteOverlay(
-        completedMode = completed,
-        showTryParkourTutorial = completed == GameMode.SHOOTER && !settings.parkourTutorialCompleted,
-        onPlayMode = {
-          tutorialTracker.dismissComplete()
-          syncTutorialState()
-          sim.setPaused(false)
-        },
-        onTryOtherTutorial = {
-          tutorialTracker.dismissComplete()
-          syncTutorialState()
-          launchParkour(forceTutorial = true)
-        },
-        onMainMenu = {
-          tutorialTracker.dismissComplete()
-          syncTutorialState()
-          sim.returnToMenu()
-        },
-      )
-    }
-
-    if (!glReady && glError == null) {
-      LoadingOverlay()
-    }
-
-    glError?.let { err ->
-      ErrorOverlay(
-        errorDetail = err,
-        onRetry = {
-          glError = null
-          glReady = false
-          glResetKey++
-        },
-      )
-    }
-
-    if (showSettings) {
-      SettingsDialog(
-        settings = settings,
-        onChange = { next -> updateSettings(next) },
-        onClose = { showSettings = false },
-        onReplayShooterTutorial = {
-          updateSettings(settings.copy(welcomeShown = true))
-          launchShooter(forceTutorial = true)
-        },
-        onReplayParkourTutorial = {
-          updateSettings(settings.copy(welcomeShown = true))
-          launchParkour(forceTutorial = true)
-        },
-      )
-    }
-
-    if (showAccountDialog) {
-      AuthAndProfileDialog(
-        session = authSession,
-        isLoading = isOnlineLoading,
-        statusMessage = uiMessage,
-        onLogin = { u, p ->
-          onlineViewModel.login(u, p, settings, onSettingsMerged = { updateSettings(it, syncCloud = false) }) {
+      if (showSettings) {
+        SettingsDialog(
+          settings = settings,
+          onChange = { next -> updateSettings(next) },
+          onClose = { showSettings = false },
+          onReplayShooterTutorial = {
+            updateSettings(settings.copy(welcomeShown = true))
+            launchFreePlayShooter(forceTutorial = true)
+          },
+          onReplayParkourTutorial = {
+            updateSettings(settings.copy(welcomeShown = true))
+            launchParkourCourse(OfflineCatalog.parkourCourses.first().id, forceTutorial = true)
+          },
+          onOpenAdvancedDiagnostics = {
+            showSettings = false
             onlineViewModel.clearMessage()
-          }
-        },
-        onRegister = { u, p, d ->
-          onlineViewModel.register(u, p, d, settings, onSettingsMerged = { updateSettings(it, syncCloud = false) }) {
+            onlineViewModel.refreshConnectivity()
+            onlineViewModel.loadUsageSnapshot()
+            showDiagnosticsDialog = true
+          },
+          onResetSave = {
+            progressionManager.resetAllProgress()
+            soundEngine.playUiClick()
+          },
+        )
+      }
+
+      if (showDiagnosticsDialog) {
+        NetworkDiagnosticsDialog(
+          connectivityStatus = connectivityStatus,
+          usageSnapshot = usageSnapshot,
+          customServerUrl = customServerUrl,
+          onTestHealth = {
+            onlineViewModel.refreshConnectivity()
+            onlineViewModel.loadUsageSnapshot()
+          },
+          onApplyServerUrl = { onlineViewModel.applyCustomServerUrl(it) },
+          onResetServerUrl = { onlineViewModel.resetServerUrl() },
+          onClose = {
             onlineViewModel.clearMessage()
-          }
-        },
-        onUpdateProfile = { d, acc, bio ->
-          onlineViewModel.updateProfile(d, acc, bio, settings.language.code, strings.cloudSyncedMsg)
-        },
-        onSyncCloud = {
-          onlineViewModel.syncCloud(
-            localSettings = settings,
-            onSettingsMerged = { updateSettings(it, syncCloud = false) },
-            syncedMessage = strings.cloudSyncedMsg,
-          )
-        },
-        onLogout = { onlineViewModel.logout() },
-        onClose = {
-          onlineViewModel.clearMessage()
-          showAccountDialog = false
-        },
-      )
-    }
-
-    if (showLeaderboardDialog) {
-      LeaderboardDialog(
-        leaderboard = leaderboard,
-        matchHistory = matchHistory,
-        isLoading = isOnlineLoading,
-        errorMessage = uiMessage,
-        isSignedIn = authSession is AuthSessionState.Authenticated,
-        onSelectMetric = { metric -> onlineViewModel.loadLeaderboard(metric) },
-        onLoadHistory = { onlineViewModel.loadMatchHistory() },
-        onClose = {
-          onlineViewModel.clearMessage()
-          showLeaderboardDialog = false
-        },
-      )
-    }
-
-    if (showDiagnosticsDialog) {
-      NetworkDiagnosticsDialog(
-        connectivityStatus = connectivityStatus,
-        usageSnapshot = usageSnapshot,
-        customServerUrl = customServerUrl,
-        onTestHealth = {
-          onlineViewModel.refreshConnectivity()
-          onlineViewModel.loadUsageSnapshot()
-        },
-        onApplyServerUrl = { onlineViewModel.applyCustomServerUrl(it) },
-        onResetServerUrl = { onlineViewModel.resetServerUrl() },
-        onClose = {
-          onlineViewModel.clearMessage()
-          showDiagnosticsDialog = false
-        },
-      )
-    }
+            showDiagnosticsDialog = false
+          },
+          wsBaseUrl = onlineViewModel.apiClient.currentWsBaseUrl(),
+          socketState = socketState,
+          wsPingMs = pingMs,
+        )
+      }
     }
   }
 }

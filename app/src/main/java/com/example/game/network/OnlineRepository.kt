@@ -181,16 +181,21 @@ class OnlineRepository(
     }.getOrElse { RepoResult.Error(it.message ?: "Network error", isNetworkError = true) }
   }
 
-  suspend fun submitParkourRecord(timeSec: Float, checkpointsCleared: Int): RepoResult<SubmitParkourRecordResponse> =
+  suspend fun submitParkourRecord(
+    timeSec: Float,
+    checkpointsCleared: Int,
+    courseId: String = "default",
+  ): RepoResult<SubmitParkourRecordResponse> =
     withContext(Dispatchers.IO) {
       if (!apiClient.isBackendConfigured() || authRepository.currentToken().isNullOrBlank()) {
         return@withContext RepoResult.Error("Not signed in.")
       }
       val ms = (timeSec * 1000f).toLong().coerceAtLeast(1_000L)
+      val cleanCourse = courseId.trim().ifBlank { "default" }
       runCatching {
         val res = apiClient.leaderboardApi.submitParkourRecord(
           SubmitParkourRecordRequest(
-            courseId = "default",
+            courseId = cleanCourse,
             bestTimeMs = ms,
             checkpointsCleared = checkpointsCleared.coerceIn(0, 100),
           )
@@ -203,12 +208,13 @@ class OnlineRepository(
       }.getOrElse { RepoResult.Error(it.message ?: "Network error", isNetworkError = true) }
     }
 
-  suspend fun fetchLeaderboard(metric: String): RepoResult<LeaderboardResponse> = withContext(Dispatchers.IO) {
+  suspend fun fetchLeaderboard(metric: String, courseId: String = "default"): RepoResult<LeaderboardResponse> = withContext(Dispatchers.IO) {
     if (!apiClient.isBackendConfigured()) {
       return@withContext RepoResult.Error("Backend URL not configured.", isNetworkError = true)
     }
+    val cleanCourse = courseId.trim().ifBlank { "default" }
     runCatching {
-      val res = apiClient.leaderboardApi.getLeaderboard(metric = metric, courseId = "default", limit = 50)
+      val res = apiClient.leaderboardApi.getLeaderboard(metric = metric, courseId = cleanCourse, limit = 50)
       if (res.isSuccessful && res.body() != null) {
         RepoResult.Success(res.body()!!)
       } else {

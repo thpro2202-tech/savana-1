@@ -14,7 +14,9 @@
     "test:unit": "tsx --test tests/unit.test.ts",
     "test:integration": "tsx --test tests/integration.test.ts",
     "test:admin": "tsx --test tests/admin.test.ts",
-    "test": "tsx --test --test-concurrency=1 tests/unit.test.ts tests/integration.test.ts tests/admin.test.ts",
+    "test:cms": "tsx --test tests/cms.test.ts",
+    "test:workflow": "tsx --test tests/workflow.test.ts",
+    "test": "tsx --test --test-concurrency=1 tests/unit.test.ts tests/integration.test.ts tests/admin.test.ts tests/cms.test.ts tests/workflow.test.ts",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

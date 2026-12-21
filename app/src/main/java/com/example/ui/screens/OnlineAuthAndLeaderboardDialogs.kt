@@ -68,6 +68,7 @@ import com.example.game.network.BackendReachability
 import com.example.game.network.ConnectivityStatus
 import com.example.game.network.LeaderboardResponse
 import com.example.game.network.MatchHistoryItemDto
+import com.example.game.network.SocketConnectionState
 import com.example.game.network.UsageSnapshotResponse
 import com.example.ui.theme.ArmorCyan
 import com.example.ui.theme.BoneWhite
@@ -716,6 +717,165 @@ fun LeaderboardDialog(
   }
 }
 
+/**
+ * Player-facing server connection modal displaying ONLY Savanna Strike Online identity,
+ * colored status indicator (Green/Yellow/Red), ping, service & multiplayer availability.
+ * Contains zero hosting-provider or technical database branding.
+ */
+@Composable
+fun ServerStatusDialog(
+  connectivityStatus: ConnectivityStatus,
+  socketState: SocketConnectionState = SocketConnectionState.DISCONNECTED,
+  pingMs: Int? = null,
+  onTestConnection: () -> Unit,
+  onClose: () -> Unit,
+) {
+  val strings = LocalStrings.current
+  val displayFont = activeDisplayFont()
+  val monoFont = activeMonoFont()
+
+  val isConnecting = connectivityStatus.reachability == BackendReachability.UNKNOWN ||
+    socketState == SocketConnectionState.CONNECTING ||
+    socketState == SocketConnectionState.RECONNECTING
+  val isConnected = connectivityStatus.reachability == BackendReachability.REACHABLE &&
+    socketState != SocketConnectionState.CONNECTING &&
+    socketState != SocketConnectionState.RECONNECTING
+  val statusColor = when {
+    isConnected -> OliveReady
+    isConnecting -> HeadshotGold
+    else -> ThreatCrimson
+  }
+  val connectionText = when {
+    isConnected -> strings.connectionConnected
+    isConnecting -> strings.connectionConnecting
+    else -> strings.connectionDisconnected
+  }
+  val serviceText = if (connectivityStatus.reachability == BackendReachability.REACHABLE) {
+    strings.serviceStatusOnline
+  } else {
+    strings.serviceStatusOffline
+  }
+  val multiplayerText = if (connectivityStatus.reachability == BackendReachability.REACHABLE) {
+    strings.multiplayerAvailableLabel
+  } else {
+    strings.multiplayerUnavailableLabel
+  }
+  val shownPingMs = pingMs ?: connectivityStatus.latencyMs?.toInt()
+
+  OnlineRtlScope {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(CharcoalVoid.copy(alpha = 0.84f))
+        .clickable(onClick = onClose),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        modifier = Modifier
+          .widthIn(max = 460.dp)
+          .fillMaxWidth(0.82f)
+          .heightIn(max = 320.dp)
+          .clip(RoundedCornerShape(8.dp))
+          .background(GunmetalSurface)
+          .border(1.5.dp, statusColor.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+          .clickable(enabled = false) {}
+          .padding(16.dp)
+          .testTag("server_status_dialog"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+              modifier = Modifier
+                .size(11.dp)
+                .clip(CircleShape)
+                .background(statusColor),
+            )
+            Text(
+              strings.serverBrandName,
+              fontFamily = displayFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 17.sp,
+              color = BoneWhite,
+            )
+          }
+          IconButton(onClick = onClose, modifier = Modifier.testTag("close_server_status_dialog")) {
+            Icon(Icons.Filled.Close, contentDescription = strings.close, tint = BoneWhite)
+          }
+        }
+
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(GunmetalDark)
+            .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+            .padding(12.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          StatusDetailRow(strings.serviceStatusLabel, serviceText, if (connectivityStatus.reachability == BackendReachability.REACHABLE) OliveReady else ThreatCrimson)
+          StatusDetailRow(strings.connectionStatusLabel, connectionText, statusColor)
+          StatusDetailRow(
+            strings.multiplayerStatusLabel,
+            multiplayerText,
+            if (connectivityStatus.reachability == BackendReachability.REACHABLE) OliveReady else ThreatCrimson,
+          )
+          StatusDetailRow(
+            if (LocalAppLanguage.current == AppLanguage.PERSIAN) "پینگ" else "Ping",
+            if (shownPingMs != null && isConnected) strings.pingLabel(shownPingMs) else "—",
+            if (shownPingMs != null && isConnected) ArmorCyan else MutedSteel,
+          )
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          TacticalActionButton(
+            label = strings.testConnection,
+            onClick = onTestConnection,
+            testTag = "server_status_refresh_button",
+            accent = OliveReady,
+            modifier = Modifier.weight(1f),
+          )
+          TacticalActionButton(
+            label = strings.close,
+            onClick = onClose,
+            testTag = "server_status_close_button",
+            accent = TacticalBorder,
+            filled = false,
+            modifier = Modifier.weight(0.75f),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun StatusDetailRow(label: String, value: String, valueColor: Color) {
+  val monoFont = activeMonoFont()
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(label, fontFamily = monoFont, fontSize = 11.sp, color = MutedSteel)
+    Spacer(modifier = Modifier.width(8.dp))
+    Text(
+      value,
+      fontFamily = monoFont,
+      fontWeight = FontWeight.Bold,
+      fontSize = 11.sp,
+      color = valueColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f, fill = false),
+    )
+  }
+}
+
 @Composable
 fun NetworkDiagnosticsDialog(
   connectivityStatus: ConnectivityStatus,
@@ -725,6 +885,9 @@ fun NetworkDiagnosticsDialog(
   onApplyServerUrl: (String) -> Unit,
   onResetServerUrl: () -> Unit,
   onClose: () -> Unit,
+  wsBaseUrl: String = "",
+  socketState: SocketConnectionState = SocketConnectionState.DISCONNECTED,
+  wsPingMs: Int? = null,
 ) {
   val lang = LocalAppLanguage.current
   val strings = LocalStrings.current
@@ -751,7 +914,8 @@ fun NetworkDiagnosticsDialog(
           .background(GunmetalSurface)
           .border(1.5.dp, ArmorCyan.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
           .clickable(enabled = false) {}
-          .padding(14.dp),
+          .padding(14.dp)
+          .testTag("advanced_diagnostics_dialog"),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -760,7 +924,7 @@ fun NetworkDiagnosticsDialog(
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Filled.NetworkCheck, contentDescription = null, tint = ArmorCyan, modifier = Modifier.size(20.dp))
-            Text(strings.serverDiagnosticsTitle, fontFamily = displayFont, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = ArmorCyan)
+            Text(strings.advancedDiagnosticsTitle, fontFamily = displayFont, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ArmorCyan)
           }
           IconButton(onClick = onClose, modifier = Modifier.testTag("close_diagnostics_dialog")) {
             Icon(Icons.Filled.Close, contentDescription = strings.close, tint = BoneWhite)
@@ -774,57 +938,73 @@ fun NetworkDiagnosticsDialog(
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           val reachable = connectivityStatus.reachability == BackendReachability.REACHABLE
-          Row(
+          val apiHealthText = when (connectivityStatus.reachability) {
+            BackendReachability.REACHABLE -> "OK${connectivityStatus.apiVersion?.let { " (v$it)" }.orEmpty()}"
+            BackendReachability.UNKNOWN -> strings.connectionConnecting
+            BackendReachability.UNCONFIGURED -> strings.onlineStatusUnconfigured
+            else -> strings.serviceStatusOffline
+          }
+          val wsStatusText = when (socketState) {
+            SocketConnectionState.CONNECTED -> strings.connectionConnected
+            SocketConnectionState.CONNECTING,
+            SocketConnectionState.RECONNECTING -> strings.connectionConnecting
+            SocketConnectionState.DISCONNECTED,
+            SocketConnectionState.FAILED -> strings.connectionDisconnected
+          }
+          val wsStatusColor = when (socketState) {
+            SocketConnectionState.CONNECTED -> OliveReady
+            SocketConnectionState.CONNECTING,
+            SocketConnectionState.RECONNECTING -> HeadshotGold
+            SocketConnectionState.DISCONNECTED -> MutedSteel
+            SocketConnectionState.FAILED -> ThreatCrimson
+          }
+
+          Column(
             modifier = Modifier
               .fillMaxWidth()
               .clip(RoundedCornerShape(6.dp))
               .background(GunmetalDark)
               .border(1.dp, (if (reachable) OliveReady else ThreatCrimson).copy(alpha = 0.65f), RoundedCornerShape(6.dp))
               .padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
           ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-              Icon(
-                if (reachable) Icons.Filled.CloudDone else Icons.Filled.CloudOff,
-                contentDescription = null,
-                tint = if (reachable) OliveReady else ThreatCrimson,
-                modifier = Modifier.size(18.dp),
-              )
-              Column {
-                Text(
-                  text = when (connectivityStatus.reachability) {
-                    BackendReachability.REACHABLE -> strings.onlineStatusOnline
-                    BackendReachability.UNCONFIGURED -> strings.onlineStatusUnconfigured
-                    BackendReachability.UNKNOWN -> strings.onlineStatusChecking
-                    else -> strings.onlineStatusOffline
-                  },
-                  fontFamily = displayFont,
-                  fontWeight = FontWeight.Bold,
-                  fontSize = 13.sp,
-                  color = if (reachable) OliveReady else SavannaAmber,
-                )
-                Text(
-                  text = if (connectivityStatus.databaseConnected) strings.dbConnectedLabel else strings.dbDisconnectedLabel,
-                  fontFamily = monoFont,
-                  fontSize = 10.sp,
-                  color = MutedSteel,
-                )
+            StatusDetailRow(strings.hostingProviderLabel, strings.hostingProviderValue, ArmorCyan)
+            StatusDetailRow(strings.apiHealthLabel, apiHealthText, if (reachable) OliveReady else ThreatCrimson)
+            StatusDetailRow(
+              if (lang == AppLanguage.PERSIAN) "وضعیت دیتابیس D1" else "D1 Database Status",
+              if (connectivityStatus.databaseConnected) strings.dbConnectedLabel else strings.dbDisconnectedLabel,
+              if (connectivityStatus.databaseConnected) OliveReady else ThreatCrimson,
+            )
+            StatusDetailRow(strings.wsConnectionStatusLabel, wsStatusText, wsStatusColor)
+            val latencyText = buildString {
+              connectivityStatus.latencyMs?.let { append("HTTP ${strings.pingLabel(it.toInt())}") }
+              wsPingMs?.let {
+                if (isNotEmpty()) append(" • ")
+                append("WS ${strings.pingLabel(it)}")
               }
+              if (isEmpty()) append("—")
             }
-            connectivityStatus.latencyMs?.let { ms ->
-              Text(
-                text = strings.pingLabel(ms.toInt()),
-                fontFamily = monoFont,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.sp,
-                color = ArmorCyan,
-              )
-            }
+            StatusDetailRow(
+              if (lang == AppLanguage.PERSIAN) "پینگ / تأخیر" else "Ping / Latency",
+              latencyText,
+              ArmorCyan,
+            )
+            StatusDetailRow(strings.serverUrlLabel, connectivityStatus.serverUrl.ifBlank { "—" }, BoneWhite)
+            StatusDetailRow(strings.wsUrlLabel, wsBaseUrl.ifBlank { "—" }, BoneWhite)
           }
 
           connectivityStatus.detailError?.let { err ->
-            Text(err, fontFamily = monoFont, fontSize = 10.sp, color = ThreatCrimson)
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark)
+                .border(1.dp, ThreatCrimson.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                .padding(8.dp),
+            ) {
+              Text(strings.lastConnectionErrorLabel, fontFamily = monoFont, fontSize = 9.sp, color = MutedSteel)
+              Text(err, fontFamily = monoFont, fontSize = 10.sp, color = ThreatCrimson)
+            }
           }
 
           TacticalTextField(

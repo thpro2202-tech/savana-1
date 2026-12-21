@@ -84,12 +84,47 @@ class OnlineSyncAndSecurityTest {
     assertEquals(123456789L, vault.loadLocalProgressTimestamp())
 
     val apiClient = ApiClient(vault)
+    // Default production BuildConfig URLs active before any override
+    assertEquals("https://savanna-strike-backend.thpro2202.workers.dev", BuildConfig.BACKEND_BASE_URL)
+    assertEquals("wss://savanna-strike-backend.thpro2202.workers.dev", BuildConfig.WS_BASE_URL)
+    assertEquals("https://savanna-strike-backend.thpro2202.workers.dev/", apiClient.currentHttpBaseUrl())
+    assertEquals("wss://savanna-strike-backend.thpro2202.workers.dev", apiClient.currentWsBaseUrl())
+    assertTrue(apiClient.isBackendConfigured())
+
+    // Verify Retrofit dynamicBaseUrlInterceptor rewrites requests to BACKEND_BASE_URL
+    val rewrittenRequests = mutableListOf<String>()
+    val probeClient = apiClient.httpClient.newBuilder()
+      .addInterceptor { chain ->
+        rewrittenRequests.add(chain.request().url.toString())
+        okhttp3.Response.Builder()
+          .request(chain.request())
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .body(okhttp3.ResponseBody.create(null, "{}"))
+          .build()
+      }
+      .build()
+    probeClient.newCall(okhttp3.Request.Builder().url("https://placeholder.local/health").build()).execute().close()
+    assertEquals("https://savanna-strike-backend.thpro2202.workers.dev/health", rewrittenRequests.last())
+
+    // Verify WebSocket URL resolves to WS_BASE_URL
+    assertEquals(
+      "wss://savanna-strike-backend.thpro2202.workers.dev/rooms/ABC123/ws",
+      "${apiClient.currentWsBaseUrl()}/rooms/ABC123/ws"
+    )
+
+    // Network Diagnostics override switches both Retrofit & WebSocket URLs and resets cleanly
     apiClient.setCustomServerUrl("http://10.0.2.2:8787")
     assertEquals("http://10.0.2.2:8787/", apiClient.currentHttpBaseUrl())
     assertEquals("ws://10.0.2.2:8787", apiClient.currentWsBaseUrl())
     assertTrue(apiClient.isBackendConfigured())
+    probeClient.newCall(okhttp3.Request.Builder().url("https://placeholder.local/health").build()).execute().close()
+    assertEquals("http://10.0.2.2:8787/health", rewrittenRequests.last())
 
     apiClient.setCustomServerUrl(null)
+    assertEquals("https://savanna-strike-backend.thpro2202.workers.dev/", apiClient.currentHttpBaseUrl())
+    assertEquals("wss://savanna-strike-backend.thpro2202.workers.dev", apiClient.currentWsBaseUrl())
     assertTrue(NetworkConfig.isPlaceholderUrl("https://YOUR_WORKER_SUBDOMAIN.workers.dev/"))
 
     vault.clearSession()

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,6 +42,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
@@ -104,6 +107,7 @@ fun HudOverlay(
   pingMs: Int? = null,
   socketState: SocketConnectionState = SocketConnectionState.DISCONNECTED,
   roomPlayers: List<WsPlayerDto> = emptyList(),
+  onSwitchWeapon: () -> Unit = {},
 ) {
   val btnScale = settings.buttonScale.coerceIn(0.75f, 1.35f)
   val hudAlpha = settings.hudOpacity.coerceIn(0.35f, 1f)
@@ -188,83 +192,307 @@ fun HudOverlay(
         .windowInsetsPadding(WindowInsets.safeDrawing)
         .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-      // ---- TOP-LEFT: One-Shot Mode Badge + FPS + KO ----
-      Row(
+      // ---- TOP-LEFT: Mode / Mission Badge + HP + FPS + KO ----
+      Column(
         modifier = Modifier
           .align(Alignment.TopStart)
           .alpha(hudAlpha),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
       ) {
-        Text(
-          text = strings.oneShotBadge,
-          fontFamily = monoFont,
-          fontWeight = FontWeight.Bold,
-          fontSize = 10.sp,
-          color = ThreatCrimson,
-          modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(GunmetalDark.copy(alpha = 0.72f))
-            .border(1.dp, ThreatCrimson.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (hud.activeMissionId != null || hud.extremeModeId != null) {
+            val hpRatio = if (hud.playerMaxHp > 0) {
+              (hud.playerHp.toFloat() / hud.playerMaxHp.toFloat()).coerceIn(0f, 1f)
+            } else {
+              1f
+            }
+            val hpColor = when {
+              hpRatio > 0.55f -> OliveReady
+              hpRatio > 0.25f -> SavannaAmber
+              else -> ThreatCrimson
+            }
+            Row(
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark.copy(alpha = 0.80f))
+                .border(1.dp, hpColor.copy(alpha = 0.72f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .testTag("hud_health_bar"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text(
+                text = if (lang == com.example.game.i18n.AppLanguage.PERSIAN) "سلامتی" else "HP",
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                color = hpColor,
+              )
+              LinearProgressIndicator(
+                progress = { hpRatio },
+                color = hpColor,
+                trackColor = CharcoalVoid,
+                modifier = Modifier
+                  .width(68.dp)
+                  .height(6.dp)
+                  .clip(RoundedCornerShape(3.dp)),
+              )
+              Text(
+                text = localizeDigits("${hud.playerHp}", lang),
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                color = BoneWhite,
+              )
+            }
+          } else {
+            Text(
+              text = strings.oneShotBadge,
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = ThreatCrimson,
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark.copy(alpha = 0.72f))
+                .border(1.dp, ThreatCrimson.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+          }
 
-        if (settings.showFps) {
-          Text(
-            text = strings.fpsSuffix(hud.fps),
-            fontFamily = monoFont,
-            fontWeight = FontWeight.Bold,
-            fontSize = 10.sp,
-            color = if (hud.fps >= 45) OliveReady else SavannaAmber,
-            modifier = Modifier
-              .clip(RoundedCornerShape(4.dp))
-              .background(GunmetalDark.copy(alpha = 0.68f))
-              .padding(horizontal = 7.dp, vertical = 4.dp),
-          )
+          if (settings.showFps) {
+            Text(
+              text = strings.fpsSuffix(hud.fps),
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = if (hud.fps >= 45) OliveReady else SavannaAmber,
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark.copy(alpha = 0.68f))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            )
+          }
+
+          if (hud.activeMissionId == null) {
+            Text(
+              text = strings.koBadge(hud.enemiesDefeated),
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = SavannaAmber,
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark.copy(alpha = 0.68f))
+                .border(1.dp, TacticalBorder.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            )
+          }
+
+          if (hud.spawnProtectionActive) {
+            Text(
+              text = strings.shieldBadge,
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = OliveReady,
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark.copy(alpha = 0.72f))
+                .border(1.dp, OliveReady.copy(alpha = 0.75f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            )
+          }
+
+          if (hud.mode == GameMode.MULTIPLAYER && pingMs != null) {
+            Text(
+              text = strings.pingLabel(pingMs),
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = if (pingMs <= 120) ArmorCyan else SavannaAmber,
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(GunmetalDark.copy(alpha = 0.72f))
+                .border(1.dp, ArmorCyan.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 7.dp, vertical = 4.dp)
+                .testTag("hud_ping_badge"),
+            )
+          }
         }
 
-        Text(
-          text = strings.koBadge(hud.enemiesDefeated),
-          fontFamily = monoFont,
-          fontWeight = FontWeight.Bold,
-          fontSize = 10.sp,
-          color = SavannaAmber,
-          modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(GunmetalDark.copy(alpha = 0.68f))
-            .border(1.dp, TacticalBorder.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-            .padding(horizontal = 7.dp, vertical = 4.dp),
-        )
-
-        if (hud.spawnProtectionActive) {
-          Text(
-            text = strings.shieldBadge,
-            fontFamily = monoFont,
-            fontWeight = FontWeight.Bold,
-            fontSize = 10.sp,
-            color = OliveReady,
+        if (hud.activeMissionId != null) {
+          val killsDone = hud.enemiesDefeated >= hud.missionGoalKills
+          val targetsDone = hud.targetsHit >= hud.missionGoalTargets
+          val isFa = lang == com.example.game.i18n.AppLanguage.PERSIAN
+          Row(
             modifier = Modifier
               .clip(RoundedCornerShape(4.dp))
-              .background(GunmetalDark.copy(alpha = 0.72f))
-              .border(1.dp, OliveReady.copy(alpha = 0.75f), RoundedCornerShape(4.dp))
-              .padding(horizontal = 7.dp, vertical = 4.dp),
-          )
+              .background(GunmetalDark.copy(alpha = 0.76f))
+              .border(1.dp, SavannaAmber.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+              .padding(horizontal = 8.dp, vertical = 3.dp)
+              .testTag("hud_mission_objectives"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              text = if (isFa) {
+                "حذف: ${localizeDigits("${hud.enemiesDefeated}/${hud.missionGoalKills}", lang)}"
+              } else {
+                "KO ${hud.enemiesDefeated}/${hud.missionGoalKills}"
+              },
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = if (killsDone) OliveReady else SavannaAmber,
+            )
+            Text(
+              text = if (isFa) {
+                "سیبل: ${localizeDigits("${hud.targetsHit}/${hud.missionGoalTargets}", lang)}"
+              } else {
+                "TGT ${hud.targetsHit}/${hud.missionGoalTargets}"
+              },
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 10.sp,
+              color = if (targetsDone) OliveReady else ArmorCyan,
+            )
+          }
         }
 
-        if (hud.mode == GameMode.MULTIPLAYER && pingMs != null) {
-          Text(
-            text = strings.pingLabel(pingMs),
-            fontFamily = monoFont,
-            fontWeight = FontWeight.Bold,
-            fontSize = 10.sp,
-            color = if (pingMs <= 120) ArmorCyan else SavannaAmber,
+        // Extreme mode tactical telemetry row (Weapon tier, timer, score, wave, accuracy, zones)
+        if (hud.extremeModeId != null) {
+          val extMode = com.example.game.modes.ExtremeGameMode.byId(hud.extremeModeId)
+          val isFa = lang == com.example.game.i18n.AppLanguage.PERSIAN
+          Row(
             modifier = Modifier
               .clip(RoundedCornerShape(4.dp))
-              .background(GunmetalDark.copy(alpha = 0.72f))
-              .border(1.dp, ArmorCyan.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-              .padding(horizontal = 7.dp, vertical = 4.dp)
-              .testTag("hud_ping_badge"),
-          )
+              .background(GunmetalDark.copy(alpha = 0.80f))
+              .border(1.dp, Color(extMode?.accentHex ?: 0xFFF59E0B).copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+              .padding(horizontal = 8.dp, vertical = 3.dp)
+              .testTag("hud_extreme_telemetry"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = if (hud.weaponTierTotal > 1) "${hud.activeWeaponName} [${hud.weaponTierIndex + 1}/${hud.weaponTierTotal}]" else hud.activeWeaponName,
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 9.sp,
+              color = ArmorCyan,
+            )
+            if (hud.matchTimeRemainingSec > 0f) {
+              val sec = hud.matchTimeRemainingSec.toInt()
+              val m = sec / 60
+              val s = sec % 60
+              Text(
+                text = localizeDigits(String.format(java.util.Locale.US, "%d:%02d", m, s), lang),
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.5.sp,
+                color = if (sec <= 15) ThreatCrimson else SavannaAmber,
+              )
+            }
+            if (hud.scoreLimit > 0 && (extMode == com.example.game.modes.ExtremeGameMode.TEAM_DEATHMATCH || extMode == com.example.game.modes.ExtremeGameMode.DOMINATION)) {
+              Text(
+                text = localizeDigits("B ${hud.teamBlueScore} : ${hud.teamRedScore} R", lang),
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.5.sp,
+                color = BoneWhite,
+              )
+            }
+            if (hud.waveTotal > 0) {
+              Text(
+                text = if (isFa) "موج ${localizeDigits("${hud.waveNumber}/${hud.waveTotal}", lang)}" else "W${hud.waveNumber}/${hud.waveTotal}",
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.5.sp,
+                color = OliveReady,
+              )
+            }
+            if (hud.zonesSummary.isNotEmpty()) {
+              Text(
+                text = hud.zonesSummary,
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                color = SavannaAmber,
+              )
+            }
+            if (hud.shotsFired > 0) {
+              Text(
+                text = localizeDigits("${hud.accuracyPct}%", lang),
+                fontFamily = monoFont,
+                fontSize = 9.sp,
+                color = MutedSteel,
+              )
+            }
+          }
+          // Compact tactical minimap
+          if (hud.minimapDots.isNotEmpty()) {
+            Box(
+              modifier = Modifier
+                .size(72.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(CharcoalVoid.copy(alpha = 0.72f))
+                .border(1.dp, ArmorCyan.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                .testTag("hud_tactical_minimap"),
+            ) {
+              Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                drawLine(Color(0x33FFFFFF), Offset(cx, 0f), Offset(cx, size.height), strokeWidth = 1f)
+                drawLine(Color(0x33FFFFFF), Offset(0f, cy), Offset(size.width, cy), strokeWidth = 1f)
+                for (dot in hud.minimapDots) {
+                  val dx = cx + dot.relX * (size.width * 0.44f)
+                  val dy = cy + dot.relZ * (size.height * 0.44f)
+                  val col = when (dot.kind) {
+                    0 -> Color(0xFF38BDF8) // ally
+                    1 -> Color(0xFFEF4444) // enemy
+                    3 -> Color(0xFFFBBF24) // neutral zone
+                    4 -> Color(0xFF38BDF8) // blue zone
+                    5 -> Color(0xFFEF4444) // red zone
+                    6 -> Color(0xFFDC2626) // boss
+                    else -> Color(0xFFE2E8F0)
+                  }
+                  val rad = when (dot.kind) {
+                    6 -> 5.5f
+                    3, 4, 5 -> 5f
+                    else -> 3.5f
+                  }
+                  drawCircle(col, radius = rad, center = Offset(dx, dy))
+                }
+                val px = cx + hud.playerMinimapX * (size.width * 0.44f)
+                val py = cy + hud.playerMinimapZ * (size.height * 0.44f)
+                drawCircle(Color(0xFF22C55E), radius = 4.2f, center = Offset(px, py))
+              }
+            }
+          }
+          if (extMode == com.example.game.modes.ExtremeGameMode.TRAINING_RANGE) {
+            Box(
+              modifier = Modifier
+                .height(48.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(GunmetalDark.copy(alpha = 0.86f))
+                .border(1.dp, ArmorCyan.copy(alpha = 0.8f), RoundedCornerShape(6.dp))
+                .clickable(onClick = onSwitchWeapon)
+                .padding(horizontal = 10.dp)
+                .testTag("hud_switch_weapon_button"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = if (isFa) "تعویض سلاح" else "SWITCH WEAPON",
+                fontFamily = monoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                color = ArmorCyan,
+              )
+            }
+          }
         }
       }
 
@@ -340,6 +568,41 @@ fun HudOverlay(
               .border(1.dp, SavannaAmber.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
               .padding(horizontal = 8.dp, vertical = 2.dp),
           )
+        }
+        if (hud.bossMaxHp > 0) {
+          val bossRatio = (hud.bossHp.toFloat() / hud.bossMaxHp.toFloat()).coerceIn(0f, 1f)
+          Column(
+            modifier = Modifier
+              .width(220.dp)
+              .clip(RoundedCornerShape(6.dp))
+              .background(CharcoalVoid.copy(alpha = 0.86f))
+              .border(1.dp, ThreatCrimson, RoundedCornerShape(6.dp))
+              .padding(horizontal = 10.dp, vertical = 5.dp)
+              .testTag("hud_boss_hp_bar"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Text(
+              text = if (lang == com.example.game.i18n.AppLanguage.PERSIAN) {
+                "ساوانا تایتان — مرحله ${localizeDigits("${hud.bossStage}", lang)}"
+              } else {
+                "SAVANNA TITAN • PHASE ${hud.bossStage}"
+              },
+              fontFamily = monoFont,
+              fontWeight = FontWeight.Bold,
+              fontSize = 9.5.sp,
+              color = ThreatCrimson,
+            )
+            LinearProgressIndicator(
+              progress = { bossRatio },
+              color = ThreatCrimson,
+              trackColor = GunmetalDark,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(7.dp)
+                .clip(RoundedCornerShape(3.dp)),
+            )
+          }
         }
         hud.statusHint?.let { hint ->
           Text(

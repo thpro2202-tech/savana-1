@@ -7,6 +7,7 @@ import com.example.game.engine.MeshBuilder
 import com.example.game.engine.RampSurface
 import com.example.game.engine.TexId
 import com.example.game.engine.Vec3
+import com.example.game.modes.ControlZone
 
 data class TexturedBatch(
   val texId: TexId,
@@ -51,20 +52,96 @@ class ParkourArenaMap : WorldMap {
   override val batches = ArrayList<TexturedBatch>(12)
   val targets = ArrayList<RangeTarget>(16)
   val ammoPads = ArrayList<AmmoPad>(4)
+  val captureZones = ArrayList<ControlZone>(4)
 
-  override val halfW = 29f
-  override val halfL = 27f
-  override val playerSpawn = Vec3(0f, 0f, 21f)
+  var mapKey: String = "default"
+    private set
+  var activeArenaMapId: ArenaMapId = ArenaMapId.DESERT_OUTPOST
+    private set
+  var spawnYawDeg: Float = 0f
+    private set
+  @Volatile private var remoteBundle: com.example.game.content.RemoteMapBundleDto? = null
+  private var includeGroundZero: Boolean = true
+
+  fun selectArenaMap(mapId: ArenaMapId) {
+    remoteBundle = null
+    activeArenaMapId = mapId
+    mapKey = if (mapId == ArenaMapId.DESERT_OUTPOST) "default" else mapId.name.lowercase()
+    halfW = 29f
+    halfL = 27f
+    playerSpawn = Vec3(0f, 0f, 21f)
+    spawnYawDeg = 0f
+    includeGroundZero = true
+    buildCollisionOnly()
+  }
+
+  override var halfW = 29f
+    private set
+  override var halfL = 27f
+    private set
+  override var playerSpawn = Vec3(0f, 0f, 21f)
+    private set
 
   private val builders = HashMap<TexId, MeshBuilder>()
   private fun b(tex: TexId): MeshBuilder = builders.getOrPut(tex) { MeshBuilder() }
 
-  fun buildCollisionOnly() {
-    colliders.clear()
-    ramps.clear()
-    targets.clear()
-    ammoPads.clear()
-    builders.clear()
+  fun setRemoteBundle(bundle: com.example.game.content.RemoteMapBundleDto?) {
+    if (bundle == null || bundle.mode != "shooter") {
+      remoteBundle = null
+      mapKey = "default"
+      halfW = 29f
+      halfL = 27f
+      playerSpawn = Vec3(0f, 0f, 21f)
+      spawnYawDeg = 0f
+      includeGroundZero = true
+    } else {
+      remoteBundle = bundle
+      mapKey = bundle.mapKey
+      halfW = bundle.halfW
+      halfL = bundle.halfL
+      playerSpawn = Vec3(bundle.playerSpawn.x, bundle.playerSpawn.y, bundle.playerSpawn.z)
+      spawnYawDeg = bundle.playerSpawn.yawDeg
+      includeGroundZero = bundle.includeGroundZero
+    }
+    buildCollisionOnly()
+  }
+
+  private fun populateSceneData() {
+    val rb = remoteBundle
+    if (rb != null) {
+      for (gp in rb.groundPlanes) {
+        val tex = runCatching { TexId.valueOf(gp.texId) }.getOrDefault(TexId.ARENA_FLOOR)
+        b(tex).addGroundPlane(gp.minX, gp.minZ, gp.maxX, gp.maxZ, gp.y, gp.uvScale.coerceIn(0.05f, 2f))
+      }
+      for (bx in rb.boxes) {
+        val tex = runCatching { TexId.valueOf(bx.texId) }.getOrDefault(TexId.WALL_CONCRETE)
+        val r = bx.tint.getOrElse(0) { 1f }.coerceIn(0.1f, 1f)
+        val g = bx.tint.getOrElse(1) { 1f }.coerceIn(0.1f, 1f)
+        val bl = bx.tint.getOrElse(2) { 1f }.coerceIn(0.1f, 1f)
+        b(tex).addBox(bx.minX, bx.minY, bx.minZ, bx.maxX, bx.maxY, bx.maxZ, bx.uvScale.coerceIn(0.05f, 2f), r, g, bl, 1f, false)
+        if (!bx.decorative && (bx.blocksPlayer || bx.blocksBullets)) {
+          colliders.add(AABB(bx.minX, bx.minY, bx.minZ, bx.maxX, bx.maxY, bx.maxZ, blocksBullets = bx.blocksBullets, blocksPlayer = bx.blocksPlayer))
+        }
+      }
+      for (rp in rb.ramps) {
+        val tex = runCatching { TexId.valueOf(rp.texId) }.getOrDefault(TexId.ACCENT_ORANGE)
+        val ramp = RampSurface(rp.minX, rp.maxX, rp.minZ, rp.maxZ, rp.startY, rp.endY, rp.axis)
+        ramps.add(ramp)
+        b(tex).addRamp(ramp, rp.uvScale.coerceIn(0.05f, 2f))
+      }
+      rb.targets.forEachIndexed { idx, rt ->
+        targets.add(RangeTarget(rt.id.takeIf { it >= 0 } ?: idx, rt.x, rt.y, rt.z, rt.facingYawDeg))
+      }
+      rb.ammoPads.forEach { pad ->
+        ammoPads.add(AmmoPad(pad.x, pad.y, pad.z))
+      }
+      return
+    }
+
+    if (activeArenaMapId != ArenaMapId.DESERT_OUTPOST) {
+      ArenaMapBuilders.build(activeArenaMapId, halfW, halfL, ::b, colliders, ramps, targets, ammoPads, captureZones)
+      return
+    }
 
     buildFloorAndPerimeter()
     buildCenterSlideAlley()        // Straight run + 2 low slide tunnels + concrete barriers
@@ -72,6 +149,18 @@ class ParkourArenaMap : WorldMap {
     buildEastClimbAndGallery()     // Climbable stepped tower, elevated target deck & tunnel #3
     buildSurroundingSkyline()      // Stylized architectural silhouettes outside arena fence
     populateTargetsAndPads()       // 12 precision shooting targets + 2 ammo pads
+    ArenaMapBuilders.build(ArenaMapId.DESERT_OUTPOST, halfW, halfL, ::b, colliders, ramps, ArrayList(), ArrayList(), captureZones)
+  }
+
+  fun buildCollisionOnly() {
+    colliders.clear()
+    ramps.clear()
+    targets.clear()
+    ammoPads.clear()
+    captureZones.clear()
+    builders.clear()
+
+    populateSceneData()
     builders.clear()
   }
 
@@ -80,14 +169,10 @@ class ParkourArenaMap : WorldMap {
     ramps.clear()
     targets.clear()
     ammoPads.clear()
+    captureZones.clear()
     builders.clear()
 
-    buildFloorAndPerimeter()
-    buildCenterSlideAlley()        // Straight run + 2 low slide tunnels + concrete barriers
-    buildWestRooftopRoute()        // Ramps, elevated rooftops, jumping gaps & high bridge
-    buildEastClimbAndGallery()     // Climbable stepped tower, elevated target deck & tunnel #3
-    buildSurroundingSkyline()      // Stylized architectural silhouettes outside arena fence
-    populateTargetsAndPads()       // 12 precision shooting targets + 2 ammo pads
+    populateSceneData()
 
     batches.forEach { it.mesh.release() }
     batches.clear()
@@ -99,6 +184,16 @@ class ParkourArenaMap : WorldMap {
       TexId.HAZARD_SLIDE to (0.16f to 22f),
       TexId.STEEL_DARK to (0.45f to 52f),
       TexId.WHITE to (0.18f to 24f),
+      TexId.DESERT_SAND to (0.04f to 8f),
+      TexId.ROCK_MESA to (0.06f to 10f),
+      TexId.CONTAINER_RUST to (0.28f to 32f),
+      TexId.CONTAINER_OLIVE to (0.26f to 30f),
+      TexId.WOOD_CRATE to (0.08f to 12f),
+      TexId.FUEL_BARREL to (0.36f to 38f),
+      TexId.TARMAC_ROAD to (0.14f to 18f),
+      TexId.CANVAS_TENT to (0.04f to 8f),
+      TexId.FOLIAGE_DRY to (0.04f to 8f),
+      TexId.SAND_BAGS to (0.05f to 8f),
     )
     for ((tex, mb) in builders) {
       if (!mb.isEmpty()) {
@@ -118,7 +213,7 @@ class ParkourArenaMap : WorldMap {
    * Computes walkable floor elevation beneath (px, pz) reachable from currentY.
    */
   override fun sampleFloorHeight(px: Float, pz: Float, currentY: Float): Float =
-    WorldCollision.sampleFloorHeight(px, pz, currentY, ramps, colliders, allowGroundZero = true)
+    WorldCollision.sampleFloorHeight(px, pz, currentY, ramps, colliders, allowGroundZero = includeGroundZero)
 
   /**
    * Returns true if a ceiling exists low enough to prevent standing up from a slide.
@@ -143,14 +238,16 @@ class ParkourArenaMap : WorldMap {
   }
 
   private fun buildFloorAndPerimeter() {
-    // Main arena floor
-    b(TexId.ARENA_FLOOR).addGroundPlane(-halfW, -halfL, halfW, halfL, 0f, uvScale = 0.25f)
+    // Main sun-baked desert outpost floor
+    b(TexId.ARENA_FLOOR).addGroundPlane(-halfW, -halfL, halfW, halfL, 0f, uvScale = 0.22f)
 
-    // Subtle painted orange starting pad + center sprint guideline
-    b(TexId.ACCENT_ORANGE).addGroundPlane(-2.8f, 18.2f, 2.8f, 23.6f, 0.02f, uvScale = 0.32f)
-    b(TexId.ACCENT_ORANGE).addGroundPlane(-0.45f, -18f, 0.45f, 18.2f, 0.018f, uvScale = 0.3f)
+    // Cracked desert tarmac road strip crossing the compound courtyard
+    b(TexId.TARMAC_ROAD).addGroundPlane(-4.2f, -18.5f, 4.2f, 24.5f, 0.015f, uvScale = 0.16f)
 
-    // Perimeter concrete retaining walls (clean low-clutter arena enclosure)
+    // Painted savanna-amber starting pad framing initial sightline
+    b(TexId.ACCENT_ORANGE).addGroundPlane(-2.8f, 18.2f, 2.8f, 23.6f, 0.024f, uvScale = 0.32f)
+
+    // Perimeter weathered concrete retaining walls
     val wt = 1.0f
     val wh = 4.6f
     solidBox(TexId.WALL_CONCRETE, -halfW - wt, 0f, -halfL - wt, halfW + wt, wh, -halfL, 0.28f)
@@ -158,7 +255,7 @@ class ParkourArenaMap : WorldMap {
     solidBox(TexId.WALL_CONCRETE, -halfW - wt, 0f, -halfL, -halfW, wh, halfL, 0.28f)
     solidBox(TexId.WALL_CONCRETE, halfW, 0f, -halfL, halfW + wt, wh, halfL, 0.28f)
 
-    // Dark steel top trim coping around perimeter walls
+    // Corrugated dark steel top trim coping around perimeter walls
     b(TexId.STEEL_DARK).addBox(-halfW - wt, wh, -halfL - wt, halfW + wt, wh + 0.35f, -halfL + 0.1f, 0.4f)
     b(TexId.STEEL_DARK).addBox(-halfW - wt, wh, halfL - 0.1f, halfW + wt, wh + 0.35f, halfL + wt, 0.4f)
     b(TexId.STEEL_DARK).addBox(-halfW - wt, wh, -halfL, -halfW + 0.1f, wh + 0.35f, halfL, 0.4f)
@@ -292,30 +389,60 @@ class ParkourArenaMap : WorldMap {
     solidBox(TexId.WALL_CONCRETE, 9.5f, 0f, -6.5f, 12.2f, 2.1f, -2.5f, 0.45f)
   }
 
-  /** Clean stylized city/training-facility towers framing the sky outside the arena */
+  /** Far Cry 2-inspired desert outpost dressing, props, flora, watchtower & mesa horizon ring */
   private fun buildSurroundingSkyline() {
-    val wall = b(TexId.WALL_CONCRETE)
-    val dark = b(TexId.STEEL_DARK)
-    val orange = b(TexId.ACCENT_ORANGE)
-    val towers = arrayOf(
-      floatArrayOf(-44f, -38f, 12f, 26f, 12f),
-      floatArrayOf(-26f, -46f, 16f, 34f, 14f),
-      floatArrayOf(0f, -52f, 20f, 22f, 16f),
-      floatArrayOf(28f, -46f, 14f, 38f, 14f),
-      floatArrayOf(46f, -22f, 12f, 28f, 16f),
-      floatArrayOf(46f, 14f, 12f, 18f, 18f),
-      floatArrayOf(-48f, 8f, 14f, 24f, 18f),
-      floatArrayOf(-38f, 38f, 18f, 20f, 14f),
-      floatArrayOf(34f, 40f, 20f, 25f, 14f),
-    )
-    for ((idx, t) in towers.withIndex()) {
-      val cx = t[0]; val cz = t[1]; val w = t[2]; val h = t[3]; val d = t[4]
-      val target = if (idx % 2 == 0) wall else dark
-      target.addBox(cx - w * 0.5f, -0.5f, cz - d * 0.5f, cx + w * 0.5f, h, cz + d * 0.5f, 0.14f, 0.78f, 0.82f, 0.86f)
-      if (idx % 3 == 0) {
-        orange.addBox(cx - w * 0.5f, h - 1.4f, cz - d * 0.5f, cx + w * 0.5f, h - 0.5f, cz + d * 0.5f, 0.25f, 0.95f, 0.95f, 0.95f)
-      }
-    }
+    // Rich panoramic desert mesa ring & outer sand terrain
+    WorldPropsBuilder.addSavannaMesaRing(::b, innerRadius = 60f, baseY = -10f, count = 14)
+
+    // Iconic wooden/steel guard watchtowers framing north corners outside wall
+    WorldPropsBuilder.addWatchtower(::b, cx = -27f, baseY = 0f, cz = -26f, deckY = 6.2f, deckSize = 4.4f)
+    WorldPropsBuilder.addWatchtower(::b, cx = 27f, baseY = 0f, cz = -26f, deckY = 5.8f, deckSize = 4.2f)
+
+    // Stacked shipping containers for unmistakable tactical silhouette
+    WorldPropsBuilder.addShippingContainer(::b, null, -25.8f, 0f, 22.0f, 4.8f, 2.6f, 2.5f, TexId.CONTAINER_RUST)
+    WorldPropsBuilder.addShippingContainer(::b, null, 25.5f, 0f, 21.8f, 4.6f, 2.6f, 2.5f, TexId.CONTAINER_OLIVE)
+    WorldPropsBuilder.addShippingContainer(::b, null, -35.0f, 0f, -12.0f, 3.0f, 2.7f, 7.2f, TexId.CONTAINER_OLIVE)
+    WorldPropsBuilder.addShippingContainer(::b, null, 35.5f, 0f, -6.0f, 3.0f, 2.7f, 7.2f, TexId.CONTAINER_RUST)
+    WorldPropsBuilder.addShippingContainer(::b, null, 35.5f, 2.7f, -6.0f, 3.0f, 2.6f, 6.4f, TexId.CONTAINER_OLIVE)
+
+    // Interior courtyard cover props: wooden crates, fuel barrels & sandbag embankments
+    WorldPropsBuilder.addSandbagWall(::b, colliders, -13.5f, 0f, 18.2f, -8.8f, 19.3f, height = 1.05f)
+    WorldPropsBuilder.addSandbagWall(::b, colliders, 8.8f, 0f, 18.2f, 13.5f, 19.3f, height = 1.05f)
+    WorldPropsBuilder.addWoodenCrate(::b, colliders, -10.8f, 0f, 16.5f, size = 1.15f, height = 1.05f)
+    WorldPropsBuilder.addWoodenCrate(::b, colliders, 11.2f, 0f, 16.2f, size = 1.15f, height = 1.05f)
+    WorldPropsBuilder.addWoodenCrate(::b, colliders, -10.5f, 0f, -14.2f, size = 1.2f, height = 1.1f)
+    WorldPropsBuilder.addWoodenCrate(::b, colliders, 10.6f, 0f, -13.8f, size = 1.2f, height = 1.1f)
+
+    // Red & olive fuel barrels grouped cleanly near flank cover
+    WorldPropsBuilder.addFuelBarrel(::b, colliders, -8.2f, 0f, 14.5f, red = true)
+    WorldPropsBuilder.addFuelBarrel(::b, colliders, -7.4f, 0f, 15.0f, red = false)
+    WorldPropsBuilder.addFuelBarrel(::b, colliders, 8.2f, 0f, 14.6f, red = true)
+    WorldPropsBuilder.addFuelBarrel(::b, colliders, 8.9f, 0f, 14.0f, red = true)
+    WorldPropsBuilder.addFuelBarrel(::b, colliders, -6.5f, 0f, -14.0f, red = true)
+    WorldPropsBuilder.addFuelBarrel(::b, colliders, 6.8f, 0f, -13.8f, red = false)
+
+    // Camp light poles along central tarmac road
+    WorldPropsBuilder.addCampLamp(::b, cx = -7.6f, baseY = 0f, cz = 9.0f, height = 5.0f)
+    WorldPropsBuilder.addCampLamp(::b, cx = 7.6f, baseY = 0f, cz = -9.0f, height = 5.0f)
+    WorldPropsBuilder.addCampLamp(::b, cx = -13.6f, baseY = 0f, cz = -15.5f, height = 5.0f)
+    WorldPropsBuilder.addCampLamp(::b, cx = 13.6f, baseY = 0f, cz = 15.5f, height = 5.0f)
+
+    // Dry savanna acacia trees & boulders framing the compound perimeter
+    WorldPropsBuilder.addAcaciaTree(::b, -38f, 0f, -28f, height = 6.4f, canopyRadius = 4.2f)
+    WorldPropsBuilder.addAcaciaTree(::b, 39f, 0f, -24f, height = 6.8f, canopyRadius = 4.4f)
+    WorldPropsBuilder.addAcaciaTree(::b, -40f, 0f, 20f, height = 5.8f, canopyRadius = 3.8f)
+    WorldPropsBuilder.addAcaciaTree(::b, 41f, 0f, 22f, height = 6.2f, canopyRadius = 4.0f)
+    WorldPropsBuilder.addAcaciaTree(::b, 0f, 0f, -40f, height = 7.2f, canopyRadius = 4.8f)
+
+    WorldPropsBuilder.addDesertBush(::b, -14.2f, 0f, 24.5f, 1.15f)
+    WorldPropsBuilder.addDesertBush(::b, 14.5f, 0f, 24.2f, 1.1f)
+    WorldPropsBuilder.addDesertBush(::b, -26.8f, 0f, -15.0f, 1.25f)
+    WorldPropsBuilder.addDesertBush(::b, 26.8f, 0f, 16.5f, 1.2f)
+
+    WorldPropsBuilder.addDesertRock(::b, -38f, -0.3f, 5f, 3.8f, 2.2f, 3.2f)
+    WorldPropsBuilder.addDesertRock(::b, 38f, -0.3f, -22f, 4.2f, 2.6f, 3.6f)
+    WorldPropsBuilder.addDesertRock(::b, -18f, -0.3f, -38f, 5.2f, 3.0f, 4.0f)
+    WorldPropsBuilder.addDesertRock(::b, 22f, -0.3f, 38f, 4.6f, 2.4f, 3.5f)
   }
 
   private fun populateTargetsAndPads() {
@@ -352,5 +479,5 @@ class ParkourArenaMap : WorldMap {
     ox: Float, oy: Float, oz: Float,
     dx: Float, dy: Float, dz: Float,
     maxDist: Float,
-  ): Float = WorldCollision.raycastWorld(ox, oy, oz, dx, dy, dz, maxDist, colliders, includeGroundPlane = true)
+  ): Float = WorldCollision.raycastWorld(ox, oy, oz, dx, dy, dz, maxDist, colliders, includeGroundPlane = includeGroundZero)
 }

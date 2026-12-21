@@ -33,8 +33,12 @@ class SoundEngine(context: Context) {
     }
 
   @Volatile var masterVolume: Float = 0.85f
+  @Volatile var musicVolume: Float = 0.35f
   @Volatile var muted: Boolean = false
+  @Volatile var musicMuted: Boolean = false
   @Volatile var hapticsEnabled: Boolean = true
+  @Volatile private var ambientRunning = false
+  private var ambientThread: Thread? = null
 
   private val pistolShot: ShortArray by lazy { synthPistol() }
   private val reloadMag: ShortArray by lazy { synthReload() }
@@ -50,10 +54,79 @@ class SoundEngine(context: Context) {
   private val enemyShot: ShortArray by lazy { synthEnemyShot() }
   private val playerHit: ShortArray by lazy { synthPlayerHit() }
   private val enemyDown: ShortArray by lazy { synthEnemyDown() }
+  private val uiClick: ShortArray by lazy { synthUiClick() }
+  private val purchaseChime: ShortArray by lazy { synthPurchaseChime() }
+  private val victoryFanfare: ShortArray by lazy { synthVictoryFanfare() }
+  private val desertAmbientLoop: ShortArray by lazy { synthDesertAmbient() }
 
   fun warmup() {
     executor.execute {
-      pistolShot; reloadMag; targetHit; targetBullseye; slideSound; jumpSound; enemyShot; playerHit
+      pistolShot; reloadMag; targetHit; targetBullseye; slideSound; jumpSound; enemyShot; playerHit; uiClick
+    }
+  }
+
+  fun playUiClick() {
+    play(uiClick, gain = 0.35f)
+    pulse(12L, 45)
+  }
+
+  fun playPurchase() {
+    play(purchaseChime, gain = 0.65f)
+    pulse(28L, 110)
+  }
+
+  fun playVictory() {
+    play(victoryFanfare, gain = 0.72f)
+    pulse(45L, 150)
+  }
+
+  @Synchronized
+  fun setAmbientEnabled(enabled: Boolean) {
+    if (enabled && !ambientRunning) {
+      ambientRunning = true
+      val t = Thread({
+        var track: AudioTrack? = null
+        try {
+          val pcm = desertAmbientLoop
+          track = AudioTrack.Builder()
+            .setAudioAttributes(
+              AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build(),
+            )
+            .setAudioFormat(
+              AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build(),
+            )
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .setBufferSizeInBytes(pcm.size * 2)
+            .build()
+          track.write(pcm, 0, pcm.size)
+          track.setLoopPoints(0, pcm.size, -1)
+          track.setVolume(if (muted || musicMuted) 0f else (musicVolume * 0.32f).coerceIn(0f, 0.5f))
+          track.play()
+          while (ambientRunning) {
+            val targetVol = if (muted || musicMuted) 0f else (musicVolume * 0.32f).coerceIn(0f, 0.5f)
+            track.setVolume(targetVol)
+            Thread.sleep(260L)
+          }
+        } catch (_: Throwable) {
+        } finally {
+          runCatching { track?.stop() }
+          runCatching { track?.release() }
+        }
+      }, "SavannaAmbientAudio")
+      t.isDaemon = true
+      ambientThread = t
+      t.start()
+    } else if (!enabled && ambientRunning) {
+      ambientRunning = false
+      ambientThread?.interrupt()
+      ambientThread = null
     }
   }
 
@@ -358,6 +431,70 @@ class SoundEngine(context: Context) {
       val f = if (t < 0.08f) 880.0 else 1320.0
       val env = exp(-((if (t < 0.08f) t else t - 0.08f) * 18f))
       out[i] = (sin(2.0 * PI * f * t).toFloat() * env * 0.50f * 25000f).toInt().toShort()
+    }
+    return out
+  }
+
+  private fun synthUiClick(): ShortArray {
+    val len = (sampleRate * 0.045f).toInt()
+    val out = ShortArray(len)
+    for (i in 0 until len) {
+      val t = i.toFloat() / sampleRate
+      val env = exp(-t * 95f)
+      val s = sin(2.0 * PI * (1120.0 - t * 6500.0) * t).toFloat() * env * 0.55f
+      out[i] = (s.coerceIn(-1f, 1f) * 18000f).toInt().toShort()
+    }
+    return out
+  }
+
+  private fun synthPurchaseChime(): ShortArray {
+    val len = (sampleRate * 0.34f).toInt()
+    val out = ShortArray(len)
+    val notes = doubleArrayOf(587.33, 880.0, 1174.66)
+    for (i in 0 until len) {
+      val t = i.toFloat() / sampleRate
+      val idx = (t / 0.09f).toInt().coerceIn(0, notes.lastIndex)
+      val local = t - idx * 0.09f
+      val env = exp(-local * 14f)
+      val s = sin(2.0 * PI * notes[idx] * t).toFloat() * env * 0.45f
+      out[i] = (s.coerceIn(-1f, 1f) * 22000f).toInt().toShort()
+    }
+    return out
+  }
+
+  private fun synthVictoryFanfare(): ShortArray {
+    val len = (sampleRate * 0.62f).toInt()
+    val out = ShortArray(len)
+    val notes = doubleArrayOf(440.0, 554.37, 659.25, 880.0)
+    for (i in 0 until len) {
+      val t = i.toFloat() / sampleRate
+      val idx = (t / 0.12f).toInt().coerceIn(0, notes.lastIndex)
+      val local = t - idx * 0.12f
+      val env = exp(-local * 9.5f)
+      val s = (sin(2.0 * PI * notes[idx] * t) * 0.36 + sin(2.0 * PI * notes[idx] * 0.5 * t) * 0.18).toFloat() * env
+      out[i] = (s.coerceIn(-1f, 1f) * 24000f).toInt().toShort()
+    }
+    return out
+  }
+
+  /** Soft procedural savanna desert wind & warm low-drone ambiance (seamless 2.4s loop) */
+  private fun synthDesertAmbient(): ShortArray {
+    val len = (sampleRate * 2.4f).toInt()
+    val out = ShortArray(len)
+    val rng = Random(404)
+    var lp1 = 0f
+    var lp2 = 0f
+    for (i in 0 until len) {
+      val t = i.toFloat() / sampleRate
+      val phase = (i.toFloat() / len) * (2.0 * PI)
+      val swell = (0.55 + 0.45 * sin(phase)).toFloat()
+      val n = rng.nextFloat() * 2f - 1f
+      lp1 = lp1 * 0.96f + n * 0.04f
+      lp2 = lp2 * 0.92f + lp1 * 0.08f
+      val wind = lp2 * swell * 2.4f
+      val drone = (sin(2.0 * PI * 73.42 * t) * 0.04 + sin(2.0 * PI * 110.0 * t) * 0.025).toFloat() * swell
+      val s = (wind + drone).coerceIn(-0.85f, 0.85f)
+      out[i] = (s * 16000f).toInt().toShort()
     }
     return out
   }

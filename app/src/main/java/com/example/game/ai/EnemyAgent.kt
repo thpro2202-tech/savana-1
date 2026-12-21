@@ -4,6 +4,7 @@ import com.example.game.engine.Math3D
 import com.example.game.engine.Vec3
 import com.example.game.model.CharacterAnimState
 import com.example.game.model.EnemyDifficulty
+import com.example.game.modes.EnemyVariant
 import com.example.game.world.ParkourArenaMap
 import kotlin.math.PI
 import kotlin.math.abs
@@ -85,6 +86,33 @@ class EnemyAgent(
   var muzzleFlashTimer = 0f
   var hasLosToPlayer = false
   var isTargetingPlayer = false
+  var teamId: Int = 1 // 0 = Ally (Blue), 1 = Enemy (Red)
+  var variant: EnemyVariant = EnemyVariant.STANDARD
+  var maxHp: Int = 100
+  var hp: Int = 100
+  var autoRespawn: Boolean = true
+  var bossStage: Int = 1
+  var scaleMult: Float = 1f
+
+  fun configureUnit(
+    teamId: Int = 1,
+    variant: EnemyVariant = EnemyVariant.STANDARD,
+    maxHp: Int = 100,
+    autoRespawn: Boolean = true,
+  ) {
+    this.teamId = teamId
+    this.variant = variant
+    this.maxHp = maxHp.coerceAtLeast(1)
+    this.hp = this.maxHp
+    this.autoRespawn = autoRespawn
+    this.bossStage = 1
+    this.scaleMult = when (variant) {
+      EnemyVariant.BOSS_TITAN -> 1.75f
+      EnemyVariant.ZOMBIE_BRUTE -> 1.32f
+      EnemyVariant.ZOMBIE_RUNNER -> 0.94f
+      else -> 1.0f
+    }
+  }
 
   // Navigation state
   private val path = ArrayList<NavEdge>(16)
@@ -169,6 +197,8 @@ class EnemyAgent(
     strafeFlipTimer = 0.9f + rng.nextFloat() * 0.9f
     dodgeCooldownTimer = 1.6f + rng.nextFloat() * 1.4f
     alive = true
+    hp = maxHp
+    bossStage = 1
     respawnTimer = 0f
     hitFlashTimer = 0f
     shootAnimTimer = 0f
@@ -202,6 +232,8 @@ class EnemyAgent(
     playerX: Float,
     playerY: Float,
     playerZ: Float,
+    reactionMult: Float = 1f,
+    spreadMult: Float = 1f,
   ): EnemyShotEvent? {
     if (hitFlashTimer > 0f) hitFlashTimer = (hitFlashTimer - dt).coerceAtLeast(0f)
     if (shootAnimTimer > 0f) shootAnimTimer = (shootAnimTimer - dt).coerceAtLeast(0f)
@@ -212,10 +244,12 @@ class EnemyAgent(
       hasLosToPlayer = false
       isTargetingPlayer = false
       burstRemaining = 0
-      respawnTimer -= dt
-      if (respawnTimer <= 0f) {
-        val nodeId = pickRespawnNode(playerX, playerZ)
-        resetAtSpawn(difficulty, nodeId)
+      if (autoRespawn) {
+        respawnTimer -= dt
+        if (respawnTimer <= 0f) {
+          val nodeId = pickRespawnNode(playerX, playerZ)
+          resetAtSpawn(difficulty, nodeId)
+        }
       }
       return null
     }
@@ -233,7 +267,7 @@ class EnemyAgent(
         losTimer = 0.11f
         hasLosToPlayer = checkLineOfSight(map, difficulty.detectRange, playerX, playerY, playerZ)
       }
-      shotEvent = updateCombat(dt, difficulty, playerX, playerY, playerZ)
+      shotEvent = updateCombat(dt, difficulty, playerX, playerY, playerZ, reactionMult, spreadMult)
     }
 
     // 2. Parkour navigation planning & repositioning (never camp in one place)
@@ -365,6 +399,8 @@ class EnemyAgent(
     playerX: Float,
     playerY: Float,
     playerZ: Float,
+    reactionMult: Float = 1f,
+    spreadMult: Float = 1f,
   ): EnemyShotEvent? {
     if (cooldownTimer > 0f) cooldownTimer = (cooldownTimer - dt).coerceAtLeast(0f)
 
@@ -388,18 +424,18 @@ class EnemyAgent(
         if (burstRemaining == 0) {
           cooldownTimer = difficulty.shotCooldownSec
         }
-        return fireShotAt(difficulty, playerX, playerY, playerZ)
+        return fireShotAt(difficulty, playerX, playerY, playerZ, spreadMult)
       }
       return null
     }
 
-    if (reactionTimer >= difficulty.reactionTimeSec && cooldownTimer <= 0f) {
+    if (reactionTimer >= difficulty.reactionTimeSec * reactionMult && cooldownTimer <= 0f) {
       burstRemaining = (difficulty.burstShots - 1).coerceAtLeast(0)
       burstIntervalTimer = difficulty.burstIntervalSec
       if (burstRemaining == 0) {
         cooldownTimer = difficulty.shotCooldownSec
       }
-      return fireShotAt(difficulty, playerX, playerY, playerZ)
+      return fireShotAt(difficulty, playerX, playerY, playerZ, spreadMult)
     }
 
     return null
@@ -410,6 +446,7 @@ class EnemyAgent(
     playerX: Float,
     playerY: Float,
     playerZ: Float,
+    spreadMult: Float = 1f,
   ): EnemyShotEvent {
     val ox = x
     val oy = y + (if (isSliding) 0.88f else 1.32f)
@@ -424,8 +461,9 @@ class EnemyAgent(
     val horiz = sqrt(dx * dx + dz * dz).coerceAtLeast(0.01f)
     val basePitch = atan2(dy, horiz) * (180f / PI.toFloat())
 
-    val yawSpread = (rng.nextFloat() * 2f - 1f) * difficulty.spreadDeg
-    val pitchSpread = (rng.nextFloat() * 2f - 1f) * difficulty.spreadDeg * 0.72f
+    val effectiveSpread = difficulty.spreadDeg * spreadMult
+    val yawSpread = (rng.nextFloat() * 2f - 1f) * effectiveSpread
+    val pitchSpread = (rng.nextFloat() * 2f - 1f) * effectiveSpread * 0.72f
     Math3D.forwardFromYawPitch(baseYaw + yawSpread, basePitch + pitchSpread, tmpShotDir)
 
     shootAnimTimer = 0.24f
@@ -836,12 +874,32 @@ class EnemyAgent(
   fun eliminate(difficulty: EnemyDifficulty): Boolean {
     if (!alive) return false
     hitFlashTimer = 0.16f
+    hp = 0
     alive = false
     respawnTimer = difficulty.respawnDelaySec
     hasLosToPlayer = false
     isTargetingPlayer = false
     burstRemaining = 0
     return true
+  }
+
+  /** Applies numeric damage (used by multi-stage Boss, Zombie Brutes, and Weapon Tiers). Returns true if defeated. */
+  fun applyDamage(amount: Int, difficulty: EnemyDifficulty): Boolean {
+    if (!alive) return false
+    hitFlashTimer = 0.14f
+    hp = (hp - amount.coerceAtLeast(1)).coerceAtLeast(0)
+    if (variant == EnemyVariant.BOSS_TITAN && maxHp > 0) {
+      val ratio = hp.toFloat() / maxHp.toFloat()
+      bossStage = when {
+        ratio <= 0.33f -> 3
+        ratio <= 0.66f -> 2
+        else -> 1
+      }
+    }
+    if (hp <= 0) {
+      return eliminate(difficulty)
+    }
+    return false
   }
 
   fun currentNode(): Int = currentNodeId

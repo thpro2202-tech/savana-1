@@ -174,31 +174,64 @@ fun MultiplayerHubOverlay(
           }
 
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (pingMs != null && socketState == SocketConnectionState.CONNECTED) {
-              Text(
-                text = strings.pingLabel(pingMs),
-                fontFamily = monoFont,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp,
-                color = OliveReady,
-                modifier = Modifier
-                  .clip(RoundedCornerShape(4.dp))
-                  .background(GunmetalDark)
-                  .border(1.dp, OliveReady.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                  .padding(horizontal = 8.dp, vertical = 4.dp),
-              )
+            val isConnecting = connectivityStatus.reachability == BackendReachability.UNKNOWN ||
+              socketState == SocketConnectionState.CONNECTING ||
+              socketState == SocketConnectionState.RECONNECTING
+            val isConnected = connectivityStatus.reachability == BackendReachability.REACHABLE &&
+              socketState != SocketConnectionState.CONNECTING &&
+              socketState != SocketConnectionState.RECONNECTING
+            val statusColor = when {
+              isConnected -> OliveReady
+              isConnecting -> HeadshotGold
+              else -> ThreatCrimson
             }
-            TacticalActionButton(
-              label = when (connectivityStatus.reachability) {
-                BackendReachability.REACHABLE -> strings.onlineStatusOnline
-                BackendReachability.UNCONFIGURED -> strings.onlineStatusUnconfigured
-                else -> strings.onlineStatusOffline
-              },
-              onClick = onOpenDiagnostics,
-              testTag = "multiplayer_diagnostics_button",
-              accent = if (connectivityStatus.reachability == BackendReachability.REACHABLE) OliveReady else SavannaAmber,
-              filled = false,
-            )
+            val statusText = when {
+              isConnected -> strings.connectionConnected
+              isConnecting -> strings.connectionConnecting
+              else -> strings.connectionDisconnected
+            }
+            val shownPingMs = pingMs ?: connectivityStatus.latencyMs?.toInt()
+            Row(
+              modifier = Modifier
+                .height(48.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(GunmetalDark)
+                .border(1.dp, statusColor.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                .clickable(onClick = onOpenDiagnostics)
+                .padding(horizontal = 10.dp)
+                .testTag("multiplayer_diagnostics_button"),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+              Box(
+                modifier = Modifier
+                  .size(9.dp)
+                  .clip(CircleShape)
+                  .background(statusColor),
+              )
+              Column(verticalArrangement = Arrangement.Center) {
+                Text(
+                  text = strings.serverBrandName,
+                  fontFamily = displayFont,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 10.sp,
+                  color = BoneWhite,
+                  maxLines = 1,
+                )
+                Text(
+                  text = if (shownPingMs != null && isConnected) {
+                    "$statusText • ${strings.pingLabel(shownPingMs)}"
+                  } else {
+                    statusText
+                  },
+                  fontFamily = monoFont,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 9.sp,
+                  color = statusColor,
+                  maxLines = 1,
+                )
+              }
+            }
             if (authSession !is AuthSessionState.Authenticated) {
               TacticalActionButton(
                 label = strings.signIn,
@@ -254,19 +287,30 @@ fun MultiplayerHubOverlay(
               verticalArrangement = Arrangement.Center,
               horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-              Icon(Icons.Filled.WifiOff, contentDescription = null, tint = SavannaAmber, modifier = Modifier.size(34.dp))
-              Spacer(modifier = Modifier.height(8.dp))
+              Icon(Icons.Filled.WifiOff, contentDescription = null, tint = ThreatCrimson, modifier = Modifier.size(34.dp))
+              Spacer(modifier = Modifier.height(6.dp))
+              Text(
+                text = strings.serverBrandName,
+                fontFamily = displayFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = BoneWhite,
+              )
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = "${strings.serviceStatusLabel}: ${strings.serviceStatusOffline} • ${strings.multiplayerStatusLabel}: ${strings.multiplayerUnavailableLabel}",
+                fontFamily = monoFont,
+                fontSize = 10.sp,
+                color = ThreatCrimson,
+              )
+              Spacer(modifier = Modifier.height(6.dp))
               Text(
                 text = strings.serverUnavailableHint,
                 fontFamily = displayFont,
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp,
-                color = BoneWhite,
+                fontWeight = FontWeight.Medium,
+                fontSize = 12.sp,
+                color = MutedSteel,
               )
-              connectivityStatus.detailError?.let { err ->
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(err, fontFamily = monoFont, fontSize = 10.sp, color = MutedSteel)
-              }
               Spacer(modifier = Modifier.height(14.dp))
               Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TacticalActionButton(
@@ -276,7 +320,7 @@ fun MultiplayerHubOverlay(
                   accent = SavannaAmber,
                 )
                 TacticalActionButton(
-                  label = strings.serverDiagnosticsTitle,
+                  label = strings.serverBrandName,
                   onClick = onOpenDiagnostics,
                   testTag = "multiplayer_open_diagnostics_button",
                   accent = ArmorCyan,

@@ -4,6 +4,7 @@ import { GameRoomDO } from './durable/GameRoomDO';
 import adminRoutes from './routes/admin';
 import authRoutes from './routes/auth';
 import cloudSaveRoutes from './routes/cloudSave';
+import contentRoutes from './routes/content';
 import leaderboardRoutes from './routes/leaderboard';
 import profileRoutes from './routes/profile';
 import roomRoutes from './routes/rooms';
@@ -24,7 +25,7 @@ app.use('*', async (c, next) => {
     c.header('Access-Control-Allow-Origin', origin);
     c.header('Vary', 'Origin');
     c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   }
 
   if (c.req.method === 'OPTIONS') {
@@ -35,7 +36,9 @@ app.use('*', async (c, next) => {
 
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
-  c.header('Cache-Control', 'no-store');
+  if (!c.res.headers.has('Cache-Control')) {
+    c.header('Cache-Control', 'no-store');
+  }
 });
 
 app.get('/health', async (c) => {
@@ -100,6 +103,7 @@ app.route('/', profileRoutes);
 app.route('/', cloudSaveRoutes);
 app.route('/', leaderboardRoutes);
 app.route('/', roomRoutes);
+app.route('/', contentRoutes);
 
 app.notFound((c) => c.json({ error: 'Endpoint not found.' }, 404));
 

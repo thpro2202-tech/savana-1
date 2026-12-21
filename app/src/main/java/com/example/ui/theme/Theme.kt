@@ -5,6 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
@@ -13,13 +14,26 @@ import com.example.game.i18n.LocalAppLanguage
 import com.example.game.i18n.LocalStrings
 import com.example.game.i18n.stringsFor
 
-private val SavannaDarkColorScheme =
-  darkColorScheme(
-    primary = SavannaAmber,
+@Composable
+fun SavannaStrikeTheme(
+  language: AppLanguage = AppLanguage.PERSIAN,
+  accentRgb: Triple<Float, Float, Float>? = null,
+  secondaryRgb: Triple<Float, Float, Float>? = null,
+  content: @Composable () -> Unit,
+) {
+  val primaryCol = accentRgb?.let {
+    Color(it.first.coerceIn(0f, 1f), it.second.coerceIn(0f, 1f), it.third.coerceIn(0f, 1f))
+  } ?: SavannaAmber
+  val secondaryCol = secondaryRgb?.let {
+    Color(it.first.coerceIn(0f, 1f), it.second.coerceIn(0f, 1f), it.third.coerceIn(0f, 1f))
+  } ?: OliveReady
+
+  val scheme = darkColorScheme(
+    primary = primaryCol,
     onPrimary = CharcoalVoid,
-    primaryContainer = SavannaAmberDark,
+    primaryContainer = primaryCol.copy(alpha = 0.25f),
     onPrimaryContainer = BoneWhite,
-    secondary = OliveReady,
+    secondary = secondaryCol,
     onSecondary = CharcoalVoid,
     secondaryContainer = GunmetalElevated,
     onSecondaryContainer = BoneWhite,
@@ -36,18 +50,13 @@ private val SavannaDarkColorScheme =
     onError = BoneWhite,
   )
 
-@Composable
-fun SavannaStrikeTheme(
-  language: AppLanguage = AppLanguage.PERSIAN,
-  content: @Composable () -> Unit,
-) {
   val isPersian = language == AppLanguage.PERSIAN
   CompositionLocalProvider(
     LocalAppLanguage provides language,
     LocalStrings provides stringsFor(language),
   ) {
     MaterialTheme(
-      colorScheme = SavannaDarkColorScheme,
+      colorScheme = scheme,
       typography = typographyFor(isPersian),
       content = content,
     )
@@ -73,4 +82,3 @@ fun activeBodyFont(): FontFamily =
 @ReadOnlyComposable
 fun tacticalSpacing(englishSp: TextUnit): TextUnit =
   if (LocalAppLanguage.current == AppLanguage.PERSIAN) 0.sp else englishSp
-

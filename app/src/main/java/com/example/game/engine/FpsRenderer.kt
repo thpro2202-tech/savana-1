@@ -8,6 +8,10 @@ import android.opengl.Matrix
 import com.example.game.entities.CharacterRenderer
 import com.example.game.model.GameMode
 import com.example.game.model.GamePhase
+import com.example.game.model.QualityLevel
+import com.example.game.model.TimeOfDayPreset
+import com.example.game.model.WeatherType
+import com.example.game.modes.ExtremeGameMode
 import com.example.game.weapons.WeaponViewModelRenderer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -47,10 +51,13 @@ class FpsRenderer(
   private var uW_SunDir = 0; private var uW_SunColor = 0; private var uW_SkyColor = 0; private var uW_GroundColor = 0
   private var uW_FogColor = 0; private var uW_FogDensity = 0; private var uW_UseFog = 0; private var uW_UseShadows = 0
   private var uW_CamPos = 0; private var uW_Tint = 0; private var uW_Spec = 0; private var uW_Shin = 0; private var uW_Emissive = 0
+  private var uW_ShadowSamples = 0; private var uW_AmbientMult = 0; private var uW_Wetness = 0
   private var uW_PointPos = 0; private var uW_PointColor = 0; private var uW_PointInt = 0
 
   private var uS_LightMVP = 0
   private var uSky_VP = 0; private var uSky_SunDir = 0; private var uSky_Time = 0
+  private var uSky_SunColor = 0; private var uSky_Zenith = 0; private var uSky_Mid = 0
+  private var uSky_Horizon = 0; private var uSky_Ground = 0; private var uSky_CloudDensity = 0; private var uSky_StarIntensity = 0
   private var uFx_VP = 0
   private var uVM_MVP = 0; private var uVM_Model = 0; private var uVM_NormalMat = 0
   private var uVM_Albedo = 0; private var uVM_Tint = 0; private var uVM_Spec = 0; private var uVM_Shin = 0; private var uVM_Emissive = 0; private var uVM_MuzzleGlow = 0
@@ -67,7 +74,7 @@ class FpsRenderer(
 
   private var fxVao = 0
   private var fxVbo = 0
-  private val maxFxVerts = 1600
+  private val maxFxVerts = 2600
   private val fxData = FloatArray(maxFxVerts * 7)
   private lateinit var fxBuf: FloatBuffer
 
@@ -229,6 +236,9 @@ class FpsRenderer(
     uW_Spec = GLES30.glGetUniformLocation(worldProg, "uSpecStrength")
     uW_Shin = GLES30.glGetUniformLocation(worldProg, "uShininess")
     uW_Emissive = GLES30.glGetUniformLocation(worldProg, "uEmissive")
+    uW_ShadowSamples = GLES30.glGetUniformLocation(worldProg, "uShadowSamples")
+    uW_AmbientMult = GLES30.glGetUniformLocation(worldProg, "uAmbientMult")
+    uW_Wetness = GLES30.glGetUniformLocation(worldProg, "uWetness")
     uW_PointPos = GLES30.glGetUniformLocation(worldProg, "uPointPos")
     uW_PointColor = GLES30.glGetUniformLocation(worldProg, "uPointColor")
     uW_PointInt = GLES30.glGetUniformLocation(worldProg, "uPointIntensity")
@@ -237,6 +247,13 @@ class FpsRenderer(
     uSky_VP = GLES30.glGetUniformLocation(skyProg, "uViewProj")
     uSky_SunDir = GLES30.glGetUniformLocation(skyProg, "uSunDir")
     uSky_Time = GLES30.glGetUniformLocation(skyProg, "uTime")
+    uSky_SunColor = GLES30.glGetUniformLocation(skyProg, "uSunColor")
+    uSky_Zenith = GLES30.glGetUniformLocation(skyProg, "uZenithColor")
+    uSky_Mid = GLES30.glGetUniformLocation(skyProg, "uMidSkyColor")
+    uSky_Horizon = GLES30.glGetUniformLocation(skyProg, "uHorizonColor")
+    uSky_Ground = GLES30.glGetUniformLocation(skyProg, "uGroundColor")
+    uSky_CloudDensity = GLES30.glGetUniformLocation(skyProg, "uCloudDensity")
+    uSky_StarIntensity = GLES30.glGetUniformLocation(skyProg, "uStarIntensity")
     uFx_VP = GLES30.glGetUniformLocation(fxProg, "uViewProj")
 
     uVM_MVP = GLES30.glGetUniformLocation(vmProg, "uMVP")
@@ -338,12 +355,38 @@ class FpsRenderer(
       fpsFrames = 0
     }
 
+    sim.consumePendingRemoteMaps(rebuildGlMeshes = true)
+    if (sim.worldGeometryDirty) {
+      sim.worldGeometryDirty = false
+      sim.map.buildGeometry()
+      sim.parkourMap.buildGeometry()
+    }
+
     sim.update(dt, currentFps)
 
-    val preset = sim.settings.graphicsPreset
-    val useShadows = preset.shadowsEnabled && shadowFboSupported
+    val settings = sim.settings
+    val mapDef = sim.map.activeArenaMapId
+    val activeTod = if (settings.timeOfDay == TimeOfDayPreset.AUTO) mapDef.defaultTimeOfDay else settings.timeOfDay
+    val activeWeather = if (settings.weather == WeatherType.AUTO) mapDef.defaultWeather else settings.weather
+    val sd = activeTod.sunDir
+    val sLen = kotlin.math.sqrt(sd.first * sd.first + sd.second * sd.second + sd.third * sd.third).coerceAtLeast(0.01f)
+    sunDir[0] = sd.first / sLen
+    sunDir[1] = sd.second / sLen
+    sunDir[2] = sd.third / sLen
+
+    val shadowMapRes = when (settings.shadowQuality) {
+      QualityLevel.LOW -> 512
+      QualityLevel.MEDIUM -> 1024
+      QualityLevel.HIGH -> 2048
+    }
+    val shadowSamples = when (settings.shadowQuality) {
+      QualityLevel.LOW -> 0
+      QualityLevel.MEDIUM -> 1
+      QualityLevel.HIGH -> 2
+    }
+    val useShadows = settings.shadowQuality != QualityLevel.LOW && shadowFboSupported
     if (useShadows) {
-      ensureShadowMap(preset.shadowMapSize)
+      ensureShadowMap(shadowMapRes)
       if (shadowFboSupported) renderShadowPass()
     }
 
@@ -354,7 +397,7 @@ class FpsRenderer(
     val aspect = width.toFloat() / height.toFloat()
     sim.getCameraPositionAndTarget(eye, center)
 
-    Matrix.perspectiveM(projMat, 0, sim.currentFov, aspect, 0.10f, 180f)
+    Matrix.perspectiveM(projMat, 0, sim.currentFov, aspect, 0.10f, settings.viewDistance.farClip)
     Matrix.setLookAtM(viewMat, 0, eye.x, eye.y, eye.z, center.x, center.y, center.z, 0f, 1f, 0f)
     if (kotlin.math.abs(sim.cameraRollDeg) > 0.05f) {
       Matrix.setIdentityM(modelMat, 0)
@@ -364,16 +407,32 @@ class FpsRenderer(
     }
     Matrix.multiplyMM(vpMat, 0, projMat, 0, viewMat, 0)
 
-    // 1. Modern sunlit parkour arena pass
+    // 1. Next-Gen dynamic lit world pass (ACES filmic + PCF shadows + micro-detail + rain wetness)
+    val baseFogDensity = if (mapDef.isIndoor) 0.015f else 0.0086f
+    val fogColor = if (activeWeather == WeatherType.SANDSTORM) {
+      Triple(0.84f, 0.62f, 0.36f)
+    } else if (activeWeather == WeatherType.FOG) {
+      Triple(
+        activeTod.fogColor.first * 0.85f + 0.15f,
+        activeTod.fogColor.second * 0.85f + 0.15f,
+        activeTod.fogColor.third * 0.85f + 0.15f,
+      )
+    } else {
+      activeTod.fogColor
+    }
+
     GLES30.glUseProgram(worldProg)
     GLES30.glUniform3f(uW_SunDir, sunDir[0], sunDir[1], sunDir[2])
-    GLES30.glUniform3f(uW_SunColor, 1.0f, 0.94f, 0.84f)
-    GLES30.glUniform3f(uW_SkyColor, 0.68f, 0.78f, 0.90f)
-    GLES30.glUniform3f(uW_GroundColor, 0.34f, 0.38f, 0.42f)
-    GLES30.glUniform3f(uW_FogColor, 0.76f, 0.80f, 0.84f)
-    GLES30.glUniform1f(uW_FogDensity, 0.0085f)
-    GLES30.glUniform1i(uW_UseFog, if (preset.fogEnabled) 1 else 0)
+    GLES30.glUniform3f(uW_SunColor, activeTod.sunColor.first, activeTod.sunColor.second, activeTod.sunColor.third)
+    GLES30.glUniform3f(uW_SkyColor, activeTod.skyColor.first, activeTod.skyColor.second, activeTod.skyColor.third)
+    GLES30.glUniform3f(uW_GroundColor, activeTod.groundColor.first, activeTod.groundColor.second, activeTod.groundColor.third)
+    GLES30.glUniform3f(uW_FogColor, fogColor.first, fogColor.second, fogColor.third)
+    GLES30.glUniform1f(uW_FogDensity, baseFogDensity * activeWeather.fogDensityMult)
+    GLES30.glUniform1i(uW_UseFog, 1)
     GLES30.glUniform1i(uW_UseShadows, if (useShadows && shadowFboSupported) 1 else 0)
+    GLES30.glUniform1i(uW_ShadowSamples, shadowSamples)
+    GLES30.glUniform1f(uW_AmbientMult, if (mapDef.isIndoor) activeTod.ambientMult * 0.82f else activeTod.ambientMult)
+    GLES30.glUniform1f(uW_Wetness, if (mapDef.isIndoor) 0.18f else activeWeather.wetness)
     GLES30.glUniform3f(uW_CamPos, eye.x, eye.y, eye.z)
     GLES30.glUniformMatrix4fv(uW_LightVP, 1, false, lightVPMat, 0)
     GLES30.glUniform3f(uW_PointPos, sim.dynamicLightPos.x, sim.dynamicLightPos.y, sim.dynamicLightPos.z)
@@ -469,12 +528,16 @@ class FpsRenderer(
         GLES30.glUniform1f(uW_Emissive, 0f)
       }
     } else {
-      // PARKOUR MODE ONLY: Glowing checkpoint & finish beacon pads (ZERO weapons / ZERO enemies)
+      // PARKOUR MODE ONLY: Glowing checkpoint, moving platforms & finish beacon pads
       GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
       GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, atlas.get(TexId.WHITE))
       GLES30.glUniform1i(uW_Albedo, 0)
       GLES30.glUniform1f(uW_Spec, 0.35f)
       GLES30.glUniform1f(uW_Shin, 36f)
+      for (mp in sim.parkourMap.movingPlatforms) {
+        GLES30.glUniform1f(uW_Emissive, 0.22f)
+        drawScaledBoxAt(ammoPadMesh, mp.x, mp.y - mp.halfH, mp.z, mp.halfW * 1.42f, mp.halfH * 8.0f, mp.halfL * 1.42f, 0.22f, 0.86f, 0.78f)
+      }
       for (cp in sim.parkourMap.checkpoints) {
         val pulse = 0.30f + 0.15f * kotlin.math.sin(totalTime * 4.5f + cp.index)
         GLES30.glUniform1f(uW_Emissive, if (cp.reached) 0.35f else pulse)
@@ -488,16 +551,29 @@ class FpsRenderer(
       GLES30.glUniform1f(uW_Emissive, 0f)
     }
 
-    // 2. Sky dome
-    renderSkyPass()
+    // 2. Dynamic sky dome (time of day, clouds, stars)
+    renderSkyPass(activeTod, activeWeather)
 
-    // 3. Tracers, dust motes & sparks
-    renderFxPass()
+    // 3. Tracers, domination beacons, weather streaks, dust motes & sparks
+    renderFxPass(activeWeather, activeTod)
 
-    // 4. First-person P9X Optical Pistol viewmodel — in SHOOTER and MULTIPLAYER combat modes
+    // 4. First-person weapon viewmodel — tinted by active weapon archetype + cosmetics
     if ((sim.mode == GameMode.SHOOTER || sim.mode == GameMode.MULTIPLAYER) &&
       (sim.phase == GamePhase.PLAYING || sim.phase == GamePhase.PAUSED)
     ) {
+      val cos = sim.activeCosmetics
+      val wt = sim.activeWeapon.tracerRgb
+      val wb = sim.activeWeapon.tintRgb
+      val blendedTint = Triple(
+        cos.weaponTint.first * wb.first,
+        cos.weaponTint.second * wb.second,
+        cos.weaponTint.third * wb.third,
+      )
+      val blendedMuzzle = Triple(
+        (cos.vfxColor.first + wt.first) * 0.5f,
+        (cos.vfxColor.second + wt.second) * 0.5f,
+        (cos.vfxColor.third + wt.third) * 0.5f,
+      )
       pistolRenderer.draw(
         aspect = aspect,
         adsBlend = sim.adsBlend,
@@ -513,6 +589,9 @@ class FpsRenderer(
         uMVP = uVM_MVP, uModel = uVM_Model, uNormalMat = uVM_NormalMat,
         uAlbedo = uVM_Albedo, uTint = uVM_Tint, uSpec = uVM_Spec, uShin = uVM_Shin,
         uEmissive = uVM_Emissive, uMuzzleGlow = uVM_MuzzleGlow,
+        weaponTint = blendedTint,
+        weaponSpecBoost = cos.weaponSpecBoost,
+        muzzleTint = blendedMuzzle,
       )
     }
   }
@@ -542,7 +621,7 @@ class FpsRenderer(
     GLES30.glCullFace(GLES30.GL_BACK)
   }
 
-  private fun renderSkyPass() {
+  private fun renderSkyPass(tod: TimeOfDayPreset, weather: WeatherType) {
     GLES30.glDepthFunc(GLES30.GL_LEQUAL)
     GLES30.glCullFace(GLES30.GL_FRONT)
     GLES30.glUseProgram(skyProg)
@@ -552,12 +631,19 @@ class FpsRenderer(
     GLES30.glUniformMatrix4fv(uSky_VP, 1, false, skyVPMat, 0)
     GLES30.glUniform3f(uSky_SunDir, sunDir[0], sunDir[1], sunDir[2])
     GLES30.glUniform1f(uSky_Time, totalTime)
+    GLES30.glUniform3f(uSky_SunColor, tod.sunColor.first, tod.sunColor.second, tod.sunColor.third)
+    GLES30.glUniform3f(uSky_Zenith, tod.zenithColor.first, tod.zenithColor.second, tod.zenithColor.third)
+    GLES30.glUniform3f(uSky_Mid, tod.midSkyColor.first, tod.midSkyColor.second, tod.midSkyColor.third)
+    GLES30.glUniform3f(uSky_Horizon, tod.horizonColor.first, tod.horizonColor.second, tod.horizonColor.third)
+    GLES30.glUniform3f(uSky_Ground, tod.groundColor.first, tod.groundColor.second, tod.groundColor.third)
+    GLES30.glUniform1f(uSky_CloudDensity, weather.cloudDensity)
+    GLES30.glUniform1f(uSky_StarIntensity, tod.starIntensity)
     skyMesh.draw()
     GLES30.glCullFace(GLES30.GL_BACK)
     GLES30.glDepthFunc(GLES30.GL_LESS)
   }
 
-  private fun renderFxPass() {
+  private fun renderFxPass(weather: WeatherType, tod: TimeOfDayPreset) {
     var cursor = 0
     fun pushVert(x: Float, y: Float, z: Float, r: Float, g: Float, b: Float, a: Float) {
       if (cursor + 7 > fxData.size) return
@@ -567,10 +653,11 @@ class FpsRenderer(
 
     var tracerVerts = 0
     if (sim.mode == GameMode.SHOOTER || sim.mode == GameMode.MULTIPLAYER) {
+      val vc = sim.activeWeapon.tracerRgb
       for (tr in sim.tracers) {
         val a = (tr.life / tr.maxLife).coerceIn(0f, 1f)
-        pushVert(tr.x0, tr.y0, tr.z0, 1f, 0.72f, 0.30f, a * 0.85f)
-        pushVert(tr.x1, tr.y1, tr.z1, 1f, 0.96f, 0.84f, a)
+        pushVert(tr.x0, tr.y0, tr.z0, vc.first, vc.second, vc.third, a * 0.90f)
+        pushVert(tr.x1, tr.y1, tr.z1, (vc.first * 0.5f + 0.5f), (vc.second * 0.5f + 0.5f), (vc.third * 0.5f + 0.5f), a)
         tracerVerts += 2
       }
       // Clean tapered projectile trail emerging directly behind the 3D bullet base
@@ -591,6 +678,19 @@ class FpsRenderer(
         )
         tracerVerts += 2
       }
+      // Domination zone vertical beacons (Blue / Red / Amber)
+      if (sim.activeExtremeMode == ExtremeGameMode.DOMINATION) {
+        for (z in sim.map.captureZones) {
+          val (cr, cg, cb) = when (z.ownerTeam) {
+            0 -> Triple(0.22f, 0.74f, 0.98f)
+            1 -> Triple(0.96f, 0.30f, 0.28f)
+            else -> Triple(1.0f, 0.76f, 0.24f)
+          }
+          pushVert(z.x, z.y + 0.1f, z.z, cr, cg, cb, 0.92f)
+          pushVert(z.x, z.y + 9.5f, z.z, cr, cg, cb, 0.08f)
+          tracerVerts += 2
+        }
+      }
     } else {
       // PARKOUR MODE: crisp vertical light beams rising from unreached checkpoints & Finish arch
       for (cp in sim.parkourMap.checkpoints) {
@@ -605,14 +705,51 @@ class FpsRenderer(
       }
     }
 
+    // Dynamic 3D weather streaks (Rain / Sandstorm) around the camera
+    val fxMult = when (sim.settings.effectsQuality) {
+      QualityLevel.LOW -> 0.4f
+      QualityLevel.MEDIUM -> 0.75f
+      QualityLevel.HIGH -> 1.0f
+    }
+    if (!sim.map.activeArenaMapId.isIndoor) {
+      when (weather) {
+        WeatherType.RAIN -> {
+          val drops = (90 * fxMult).toInt()
+          for (i in 0 until drops) {
+            val seed = i * 1.713f
+            val wx = eye.x + ((kotlin.math.sin(seed * 12.3f) * 14f))
+            val wz = eye.z + ((kotlin.math.cos(seed * 9.7f) * 14f))
+            val wy = 14f - ((totalTime * 16f + seed * 3.1f) % 15f)
+            pushVert(wx, wy, wz, 0.74f, 0.86f, 1.0f, 0.42f)
+            pushVert(wx + 0.08f, wy - 0.95f, wz + 0.04f, 0.62f, 0.78f, 0.96f, 0.14f)
+            tracerVerts += 2
+          }
+        }
+        WeatherType.SANDSTORM -> {
+          val gusts = (75 * fxMult).toInt()
+          for (i in 0 until gusts) {
+            val seed = i * 2.137f
+            val wx = eye.x + ((((totalTime * 12f + seed * 7f) % 28f) - 14f))
+            val wz = eye.z + (kotlin.math.sin(seed * 5.9f) * 15f)
+            val wy = 0.6f + kotlin.math.abs(kotlin.math.cos(seed * 4.3f)) * 5.5f
+            pushVert(wx, wy, wz, 0.92f, 0.70f, 0.42f, 0.34f)
+            pushVert(wx - 2.4f, wy - 0.18f, wz, 0.88f, 0.64f, 0.36f, 0.05f)
+            tracerVerts += 2
+          }
+        }
+        else -> {}
+      }
+    }
+
     val startP = cursor / 7
-    val maxMotes = sim.settings.graphicsPreset.dustMotes
+    val maxMotes = (sim.settings.graphicsPreset.dustMotes * fxMult).toInt()
+    val moteBright = if (tod == TimeOfDayPreset.NIGHT) 0.55f else 1.0f
     for (i in 0 until minOf(maxMotes, sim.dustMotes.size)) {
       val m = sim.dustMotes[i]
       val s = 0.045f
-      pushVert(m.x - s, m.y - s, m.z, 1f, 0.94f, 0.82f, 0.30f)
-      pushVert(m.x + s, m.y - s, m.z, 1f, 0.94f, 0.82f, 0.30f)
-      pushVert(m.x, m.y + s, m.z, 1f, 0.94f, 0.82f, 0.30f)
+      pushVert(m.x - s, m.y - s, m.z, moteBright, 0.94f * moteBright, 0.82f * moteBright, 0.28f)
+      pushVert(m.x + s, m.y - s, m.z, moteBright, 0.94f * moteBright, 0.82f * moteBright, 0.28f)
+      pushVert(m.x, m.y + s, m.z, moteBright, 0.94f * moteBright, 0.82f * moteBright, 0.28f)
     }
     for (p in sim.particles) {
       val s = p.size
@@ -661,6 +798,24 @@ class FpsRenderer(
     Matrix.translateM(modelMat, 0, x, y, z)
     if (ry != 0f) Matrix.rotateM(modelMat, 0, ry, 0f, 1f, 0f)
     if (rx != 0f) Matrix.rotateM(modelMat, 0, rx, 1f, 0f, 0f)
+    Matrix.multiplyMM(mvpMat, 0, vpMat, 0, modelMat, 0)
+    extractNorm(modelMat, normMat)
+    GLES30.glUniformMatrix4fv(uW_MVP, 1, false, mvpMat, 0)
+    GLES30.glUniformMatrix4fv(uW_Model, 1, false, modelMat, 0)
+    GLES30.glUniformMatrix3fv(uW_NormalMat, 1, false, normMat, 0)
+    GLES30.glUniform4f(uW_Tint, r, g, b, 1f)
+    mesh.draw()
+  }
+
+  private fun drawScaledBoxAt(
+    mesh: Mesh,
+    x: Float, y: Float, z: Float,
+    sx: Float, sy: Float, sz: Float,
+    r: Float, g: Float, b: Float,
+  ) {
+    Matrix.setIdentityM(modelMat, 0)
+    Matrix.translateM(modelMat, 0, x, y, z)
+    Matrix.scaleM(modelMat, 0, sx, sy, sz)
     Matrix.multiplyMM(mvpMat, 0, vpMat, 0, modelMat, 0)
     extractNorm(modelMat, normMat)
     GLES30.glUniformMatrix4fv(uW_MVP, 1, false, mvpMat, 0)

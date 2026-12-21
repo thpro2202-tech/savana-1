@@ -8,6 +8,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>پنل مدیریت ساوانا استرایک | Savanna Strike Admin</title>
   <link rel="stylesheet" href="/admin/styles.css">
+  <script src="/admin/cms.js" defer></script>
   <script src="/admin/app.js" defer></script>
 </head>
 <body>
@@ -49,6 +50,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
           <button type="button" class="nav-item" data-tab="users" id="tab-users">کاربران و مسدودیت</button>
           <button type="button" class="nav-item" data-tab="rooms" id="tab-rooms">اتاق‌های چندنفره</button>
           <button type="button" class="nav-item" data-tab="leaderboard" id="tab-leaderboard">جدول امتیازات و مسابقات</button>
+          <button type="button" class="nav-item" data-tab="content" id="tab-content">مدیریت محتوای زنده (CMS)</button>
           <button type="button" class="nav-item" data-tab="monitoring" id="tab-monitoring">پایش سرور و سهمیه</button>
           <button type="button" class="nav-item" data-tab="audit" id="tab-audit">گزارش عملکرد (Audit)</button>
         </nav>
@@ -442,6 +444,7 @@ const ADMIN_JS = `'use strict';
         users: { nav: 'کاربران و مسدودیت', title: 'مدیریت کاربران', sub: 'جستجو، مشاهده آمار و مسدودسازی یا رفع مسدودیت بازیکنان' },
         rooms: { nav: 'اتاق‌های چندنفره', title: 'اتاق‌های چندنفره زنده', sub: 'پایش اتاق‌های فعال Durable Objects و بستن اضطراری' },
         leaderboard: { nav: 'جدول امتیازات و مسابقات', title: 'جدول امتیازات و تاریخچه نبردها', sub: 'رتبه‌بندی تیراندازی، رکوردهای پارکور و نتایج مسابقات' },
+        content: { nav: 'مدیریت محتوای زنده (CMS)', title: 'مدیریت محتوای زنده بدون آپدیت APK', sub: 'انتشار نقشه، اطلاعیه، رویداد، تنظیمات از راه دور و بازگشت نسخه' },
         monitoring: { nav: 'پایش سرور و سهمیه', title: 'پایش سرور و سهمیه رایگان کلودفلر', sub: 'ترافیک روزانه، خواندن/نوشتن D1 و هشدارهای مصرف' },
         audit: { nav: 'گزارش عملکرد (Audit)', title: 'گزارش عملکرد مالک', sub: 'ثبت کامل تمام اقدامات مدیریتی همراه با دلیل و نتیجه' }
       },
@@ -573,6 +576,7 @@ const ADMIN_JS = `'use strict';
         users: { nav: 'Users & Bans', title: 'User Management', sub: 'Search accounts, inspect records, and enforce suspensions' },
         rooms: { nav: 'Multiplayer Rooms', title: 'Live Multiplayer Rooms', sub: 'Inspect active Durable Object rooms and force-close rooms' },
         leaderboard: { nav: 'Leaderboard & Matches', title: 'Leaderboard & Match History', sub: 'Global shooter rankings, parkour times, and completed matches' },
+        content: { nav: 'Live Content (CMS)', title: 'Live Content Management', sub: 'Publish maps, announcements, events, remote config, and rollbacks without APK rebuilds' },
         monitoring: { nav: 'Server & Quotas', title: 'Server Monitoring & Free-Tier Quotas', sub: 'Daily traffic, D1 reads/writes, DO usage, and warnings' },
         audit: { nav: 'Audit Logs', title: 'Owner Audit Logs', sub: 'Tamper-evident record of every moderation action' }
       },
@@ -850,6 +854,17 @@ const ADMIN_JS = `'use strict';
       else if (currentTab === 'users') await renderUsers(container);
       else if (currentTab === 'rooms') await renderRooms(container);
       else if (currentTab === 'leaderboard') await renderLeaderboard(container);
+      else if (currentTab === 'content') await window.SavannaCms.render(container, {
+        el, clearNode, apiFetch,
+        apiFetchBlob: async (path) => {
+          const headers = {};
+          if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
+          const res = await fetch(path, { headers });
+          if (!res.ok) throw new Error('Preview fetch failed (HTTP ' + res.status + ')');
+          return await res.blob();
+        },
+        showToast, openModal, closeModal, fmtNum, fmtDate, lang, baseTr: t()
+      });
       else if (currentTab === 'monitoring') await renderMonitoring(container);
       else if (currentTab === 'audit') await renderAuditLogs(container);
     } catch (err) {
@@ -1564,7 +1579,19 @@ const ADMIN_JS = `'use strict';
       el('option', { value: 'user_unban', text: 'user_unban' }),
       el('option', { value: 'room_close', text: 'room_close' }),
       el('option', { value: 'parkour_record_remove', text: 'parkour_record_remove' }),
-      el('option', { value: 'player_stats_reset', text: 'player_stats_reset' })
+      el('option', { value: 'player_stats_reset', text: 'player_stats_reset' }),
+      el('option', { value: 'cms_map_publish', text: 'cms_map_publish' }),
+      el('option', { value: 'cms_announcement_publish', text: 'cms_announcement_publish' }),
+      el('option', { value: 'cms_config_publish', text: 'cms_config_publish' }),
+      el('option', { value: 'cms_release_rollback', text: 'cms_release_rollback' }),
+      el('option', { value: 'cms_update_preview', text: 'cms_update_preview' }),
+      el('option', { value: 'cms_update_test_start', text: 'cms_update_test_start' }),
+      el('option', { value: 'cms_update_test_complete', text: 'cms_update_test_complete' }),
+      el('option', { value: 'cms_update_approve', text: 'cms_update_approve' }),
+      el('option', { value: 'cms_update_reject', text: 'cms_update_reject' }),
+      el('option', { value: 'cms_update_publish', text: 'cms_update_publish' }),
+      el('option', { value: 'cms_update_return_draft', text: 'cms_update_return_draft' }),
+      el('option', { value: 'cms_draft_edit', text: 'cms_draft_edit' })
     ]);
     actionSelect.value = auditFilter.actionType;
 
@@ -1693,6 +1720,7 @@ const ADMIN_JS = `'use strict';
 })();
 `;
 
+import { ADMIN_CMS_JS } from './cmsClientJs';
 import { authenticateUserToken, extractBearerToken } from '../middleware/auth';
 
 const adminUiRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -1727,6 +1755,12 @@ adminUiRoutes.get('/admin/styles.css', (c) => {
   c.header('Content-Type', 'text/css; charset=utf-8');
   c.header('X-Content-Type-Options', 'nosniff');
   return c.body(ADMIN_CSS, 200);
+});
+
+adminUiRoutes.get('/admin/cms.js', (c) => {
+  c.header('Content-Type', 'application/javascript; charset=utf-8');
+  c.header('X-Content-Type-Options', 'nosniff');
+  return c.body(ADMIN_CMS_JS, 200);
 });
 
 adminUiRoutes.get('/admin/app.js', (c) => {

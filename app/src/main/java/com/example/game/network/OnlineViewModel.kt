@@ -3,6 +3,11 @@ package com.example.game.network
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.game.content.ActiveLiveContent
+import com.example.game.content.ContentSyncState
+import com.example.game.content.OwnerPreviewReport
+import com.example.game.content.RemoteContentManager
 import com.example.game.engine.GameSimulation
 import com.example.game.model.GameMode
 import com.example.game.model.GameSettings
@@ -18,6 +23,12 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
   val authRepository = AuthRepository(apiClient, tokenVault)
   val onlineRepository = OnlineRepository(apiClient, tokenVault, authRepository)
   val socketClient = MultiplayerSocketClient(apiClient, authRepository)
+  val contentManager = RemoteContentManager(
+    contentApi = apiClient.contentApi,
+    moshi = apiClient.moshi,
+    cacheRootDir = application.filesDir,
+    isBackendConfigured = { apiClient.isBackendConfigured() },
+  )
 
   val connectivityStatus: StateFlow<ConnectivityStatus> = connectivityChecker.status
   val authSession: StateFlow<AuthSessionState> = authRepository.session
@@ -26,6 +37,11 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
   val roomState: StateFlow<RoomUiSnapshot> = socketClient.roomState
   val matchReport: StateFlow<WsMatchReportDto?> = socketClient.matchReport
   val socketError: StateFlow<String?> = socketClient.errorBanner
+  val liveContent: StateFlow<ActiveLiveContent> = contentManager.liveContent
+  val contentSyncState: StateFlow<ContentSyncState> = contentManager.syncState
+
+  private val _ownerPreviewReport = MutableStateFlow<OwnerPreviewReport?>(null)
+  val ownerPreviewReport: StateFlow<OwnerPreviewReport?> = _ownerPreviewReport.asStateFlow()
 
   private val _leaderboard = MutableStateFlow<LeaderboardResponse?>(null)
   val leaderboard: StateFlow<LeaderboardResponse?> = _leaderboard.asStateFlow()
@@ -52,6 +68,18 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
   private var lastLaunchedMatchKey: String? = null
 
   init {
+    contentManager.loadCachedSync(BuildConfig.VERSION_CODE)
+
+    viewModelScope.launch {
+      liveContent.collect { content ->
+        boundSimulation?.queueRemoteContent(
+          config = content.config,
+          parkourBundle = content.activeParkourBundle,
+          shooterBundle = content.activeShooterBundle,
+        )
+      }
+    }
+
     viewModelScope.launch {
       roomState.collect { snap ->
         val room = snap.room ?: return@collect
@@ -73,6 +101,12 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
 
   fun bindSimulation(sim: GameSimulation) {
     boundSimulation = sim
+    val currentLive = liveContent.value
+    sim.queueRemoteContent(
+      config = currentLive.config,
+      parkourBundle = currentLive.activeParkourBundle,
+      shooterBundle = currentLive.activeShooterBundle,
+    )
     sim.onLocalMoveBroadcast = { x, y, z, vx, vy, vz, yaw, pitch, anim, sliding, ads, grounded ->
       socketClient.sendMoveIfDue(x, y, z, vx, vy, vz, yaw, pitch, anim, sliding, ads, grounded)
     }
@@ -95,10 +129,41 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun refreshLiveContent() {
+    contentManager.startSync(viewModelScope, BuildConfig.VERSION_CODE)
+  }
+
+  fun cancelContentSync() {
+    contentManager.cancelSync()
+  }
+
+  fun isAuthenticatedOwner(): Boolean {
+    val session = authSession.value as? AuthSessionState.Authenticated ?: return false
+    return session.verifiedOnline && session.user.isOwner && session.user.role == "admin"
+  }
+
+  fun loadOwnerPreview(focusType: String? = null, focusId: String? = null) {
+    if (!isAuthenticatedOwner()) return
+    viewModelScope.launch {
+      val (_, report) = contentManager.syncOwnerPreviewBlocking(
+        clientVersionCode = BuildConfig.VERSION_CODE,
+        focusType = focusType,
+        focusId = focusId,
+      )
+      _ownerPreviewReport.value = report
+    }
+  }
+
+  fun exitOwnerPreview() {
+    contentManager.exitOwnerPreview(BuildConfig.VERSION_CODE)
+    _ownerPreviewReport.value = null
+  }
+
   fun restoreAndSync(
     localSettings: GameSettings,
     onSettingsMerged: (GameSettings) -> Unit,
   ) {
+    refreshLiveContent()
     viewModelScope.launch {
       connectivityChecker.checkBackendHealth()
       val session = authRepository.restoreSession()
@@ -178,6 +243,7 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
       _isLoading.value = true
       socketClient.leaveRoom()
       lastLaunchedMatchKey = null
+      exitOwnerPreview()
       authRepository.logout()
       _matchHistory.value = emptyList()
       _isLoading.value = false
@@ -232,21 +298,26 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun onParkourCourseCompleted(timeSec: Float, checkpointsCleared: Int, localSettings: GameSettings) {
+  fun onParkourCourseCompleted(
+    timeSec: Float,
+    checkpointsCleared: Int,
+    localSettings: GameSettings,
+    courseId: String = "default",
+  ) {
     tokenVault.saveLocalProgressTimestamp(System.currentTimeMillis())
     if (authRepository.currentToken() != null && apiClient.isBackendConfigured()) {
       viewModelScope.launch {
-        onlineRepository.submitParkourRecord(timeSec, checkpointsCleared)
+        onlineRepository.submitParkourRecord(timeSec, checkpointsCleared, courseId)
         onlineRepository.uploadCloudSave(localSettings)
       }
     }
   }
 
-  fun loadLeaderboard(metric: String) {
+  fun loadLeaderboard(metric: String, courseId: String = boundSimulation?.parkourMap?.courseId ?: "default") {
     viewModelScope.launch {
       _isLoading.value = true
       _uiMessage.value = null
-      when (val res = onlineRepository.fetchLeaderboard(metric)) {
+      when (val res = onlineRepository.fetchLeaderboard(metric, courseId)) {
         is RepoResult.Success -> _leaderboard.value = res.data
         is RepoResult.Error -> _uiMessage.value = res.message
       }
@@ -358,6 +429,7 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
     val cleaned = url.trim().trimEnd('/')
     apiClient.setCustomServerUrl(cleaned.ifBlank { null })
     _customServerUrl.value = cleaned
+    refreshLiveContent()
     viewModelScope.launch {
       connectivityChecker.checkBackendHealth()
       loadUsageSnapshot()
@@ -367,12 +439,14 @@ class OnlineViewModel(application: Application) : AndroidViewModel(application) 
   fun resetServerUrl() {
     apiClient.setCustomServerUrl(null)
     _customServerUrl.value = ""
+    refreshLiveContent()
     viewModelScope.launch {
       connectivityChecker.checkBackendHealth()
     }
   }
 
   override fun onCleared() {
+    contentManager.cancelSync()
     socketClient.leaveRoom()
     super.onCleared()
   }

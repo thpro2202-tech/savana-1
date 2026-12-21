@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   GAME_ROOMS: DurableObjectNamespace;
+  R2_ASSETS?: R2Bucket;
   JWT_SECRET?: string;
   ALLOWED_ORIGINS?: string;
   API_VERSION?: string;

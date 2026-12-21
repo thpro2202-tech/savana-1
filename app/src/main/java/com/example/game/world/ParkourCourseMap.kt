@@ -5,6 +5,7 @@ import com.example.game.engine.MeshBuilder
 import com.example.game.engine.RampSurface
 import com.example.game.engine.TexId
 import com.example.game.engine.Vec3
+import com.example.game.modes.MovingPlatform
 
 data class ParkourCheckpoint(
   val index: Int,
@@ -37,15 +38,91 @@ class ParkourCourseMap : WorldMap {
   override val ramps = ArrayList<RampSurface>(12)
   override val batches = ArrayList<TexturedBatch>(10)
   val checkpoints = ArrayList<ParkourCheckpoint>(6)
+  val movingPlatforms = ArrayList<MovingPlatform>(6)
 
-  override val halfW = 34f
-  override val halfL = 48f
-  override val playerSpawn = Vec3(0f, 0.0f, 38f)
-  override val hasVoidFall: Boolean = true
-  override val voidFallY: Float = -3.8f
+  var courseId: String = "default"
+    private set
+  var activeBuiltInCourseId: String = "canyon_containers"
+    private set
+  var spawnYawDeg: Float = 0f
+    private set
+  @Volatile private var remoteBundle: com.example.game.content.RemoteMapBundleDto? = null
+  private var includeGroundZero: Boolean = false
+
+  override var halfW = 34f
+    private set
+  override var halfL = 48f
+    private set
+  override var playerSpawn = Vec3(0f, 0.0f, 38f)
+    private set
+  override var hasVoidFall: Boolean = true
+    private set
+  override var voidFallY: Float = -3.8f
+    private set
 
   private val builders = HashMap<TexId, MeshBuilder>()
   private fun b(tex: TexId): MeshBuilder = builders.getOrPut(tex) { MeshBuilder() }
+
+  fun selectBuiltInCourse(id: String) {
+    remoteBundle = null
+    activeBuiltInCourseId = when (id) {
+      "dune_sprint", "watchtower_run", "canyon_containers" -> id
+      else -> "canyon_containers"
+    }
+    courseId = activeBuiltInCourseId
+    when (activeBuiltInCourseId) {
+      "dune_sprint" -> {
+        halfW = 28f; halfL = 44f
+        playerSpawn = Vec3(0f, 0.0f, 34f); spawnYawDeg = 0f
+      }
+      "watchtower_run" -> {
+        halfW = 32f; halfL = 44f
+        playerSpawn = Vec3(0f, 0.0f, 34f); spawnYawDeg = 0f
+      }
+      else -> {
+        halfW = 34f; halfL = 48f
+        playerSpawn = Vec3(0f, 0.0f, 38f); spawnYawDeg = 0f
+      }
+    }
+    hasVoidFall = true
+    voidFallY = -3.8f
+    includeGroundZero = false
+    populateMovingPlatforms()
+    buildCollisionOnly()
+  }
+
+  fun populateMovingPlatforms(enableExtreme: Boolean = true) {
+    movingPlatforms.clear()
+    if (!enableExtreme) return
+    movingPlatforms.add(MovingPlatform(0, -3.5f, 1.35f, 18f, 2.1f, 0.25f, 2.1f, ampX = 3.2f, ampY = 0f, ampZ = 0f, speed = 1.4f, phase = 0f))
+    movingPlatforms.add(MovingPlatform(1, 3.5f, 2.15f, 6f, 2.0f, 0.25f, 2.0f, ampX = 3.6f, ampY = 0.55f, ampZ = 0f, speed = 1.65f, phase = 1.5f))
+    movingPlatforms.add(MovingPlatform(2, 0f, 2.65f, -10f, 2.2f, 0.25f, 2.2f, ampX = 0f, ampY = 0.9f, ampZ = 2.8f, speed = 1.35f, phase = 0.7f))
+  }
+
+  fun setRemoteBundle(bundle: com.example.game.content.RemoteMapBundleDto?) {
+    if (bundle == null || bundle.mode != "parkour") {
+      remoteBundle = null
+      courseId = "default"
+      halfW = 34f
+      halfL = 48f
+      playerSpawn = Vec3(0f, 0.0f, 38f)
+      spawnYawDeg = 0f
+      hasVoidFall = true
+      voidFallY = -3.8f
+      includeGroundZero = false
+    } else {
+      remoteBundle = bundle
+      courseId = bundle.mapKey
+      halfW = bundle.halfW
+      halfL = bundle.halfL
+      playerSpawn = Vec3(bundle.playerSpawn.x, bundle.playerSpawn.y, bundle.playerSpawn.z)
+      spawnYawDeg = bundle.playerSpawn.yawDeg
+      hasVoidFall = bundle.hasVoidFall
+      voidFallY = bundle.voidFallY
+      includeGroundZero = bundle.includeGroundZero
+    }
+    buildCollisionOnly()
+  }
 
   fun buildCollisionOnly() {
     colliders.clear()
@@ -73,6 +150,13 @@ class ParkourCourseMap : WorldMap {
       TexId.HAZARD_SLIDE to (0.18f to 22f),
       TexId.STEEL_DARK to (0.45f to 52f),
       TexId.WHITE to (0.20f to 26f),
+      TexId.DESERT_SAND to (0.04f to 8f),
+      TexId.ROCK_MESA to (0.06f to 10f),
+      TexId.CONTAINER_RUST to (0.28f to 32f),
+      TexId.CONTAINER_OLIVE to (0.26f to 30f),
+      TexId.WOOD_CRATE to (0.08f to 12f),
+      TexId.CANVAS_TENT to (0.04f to 8f),
+      TexId.FOLIAGE_DRY to (0.04f to 8f),
     )
     for ((tex, mb) in builders) {
       if (!mb.isEmpty()) {
@@ -88,8 +172,19 @@ class ParkourCourseMap : WorldMap {
     batches.clear()
   }
 
-  override fun sampleFloorHeight(px: Float, pz: Float, currentY: Float): Float =
-    WorldCollision.sampleFloorHeight(px, pz, currentY, ramps, colliders, allowGroundZero = false)
+  override fun sampleFloorHeight(px: Float, pz: Float, currentY: Float): Float {
+    var best = WorldCollision.sampleFloorHeight(px, pz, currentY, ramps, colliders, allowGroundZero = includeGroundZero)
+    for (mp in movingPlatforms) {
+      val topY = mp.y + mp.halfH
+      if (px >= mp.x - mp.halfW && px <= mp.x + mp.halfW &&
+        pz >= mp.z - mp.halfL && pz <= mp.z + mp.halfL &&
+        topY <= currentY + 1.05f && topY > best
+      ) {
+        best = topY
+      }
+    }
+    return best
+  }
 
   override fun hasLowCeiling(px: Float, py: Float, pz: Float, radius: Float): Boolean =
     WorldCollision.hasLowCeiling(px, py, pz, radius, colliders)
@@ -98,7 +193,7 @@ class ParkourCourseMap : WorldMap {
     ox: Float, oy: Float, oz: Float,
     dx: Float, dy: Float, dz: Float,
     maxDist: Float,
-  ): Float = WorldCollision.raycastWorld(ox, oy, oz, dx, dy, dz, maxDist, colliders, includeGroundPlane = false)
+  ): Float = WorldCollision.raycastWorld(ox, oy, oz, dx, dy, dz, maxDist, colliders, includeGroundPlane = includeGroundZero)
 
   private fun solidBox(
     tex: TexId,
@@ -127,7 +222,61 @@ class ParkourCourseMap : WorldMap {
     b(TexId.ACCENT_ORANGE).addGroundPlane(minX + postW, minZ - 0.8f, maxX - postW, maxZ + 0.8f, baseY + 0.025f, 0.35f)
   }
 
+  private fun buildRemoteCourse(bundle: com.example.game.content.RemoteMapBundleDto) {
+    for (gp in bundle.groundPlanes) {
+      val tex = runCatching { TexId.valueOf(gp.texId) }.getOrDefault(TexId.ARENA_FLOOR)
+      b(tex).addGroundPlane(gp.minX, gp.minZ, gp.maxX, gp.maxZ, gp.y, gp.uvScale.coerceIn(0.05f, 2f))
+    }
+    for (bx in bundle.boxes) {
+      val tex = runCatching { TexId.valueOf(bx.texId) }.getOrDefault(TexId.ROOF_DECK)
+      val r = bx.tint.getOrElse(0) { 1f }.coerceIn(0.1f, 1f)
+      val g = bx.tint.getOrElse(1) { 1f }.coerceIn(0.1f, 1f)
+      val bl = bx.tint.getOrElse(2) { 1f }.coerceIn(0.1f, 1f)
+      b(tex).addBox(bx.minX, bx.minY, bx.minZ, bx.maxX, bx.maxY, bx.maxZ, bx.uvScale.coerceIn(0.05f, 2f), r, g, bl, 1f, false)
+      if (!bx.decorative && (bx.blocksPlayer || bx.blocksBullets)) {
+        colliders.add(AABB(bx.minX, bx.minY, bx.minZ, bx.maxX, bx.maxY, bx.maxZ, blocksBullets = bx.blocksBullets, blocksPlayer = bx.blocksPlayer))
+      }
+    }
+    for (rp in bundle.ramps) {
+      val tex = runCatching { TexId.valueOf(rp.texId) }.getOrDefault(TexId.ACCENT_ORANGE)
+      val ramp = RampSurface(rp.minX, rp.maxX, rp.minZ, rp.maxZ, rp.startY, rp.endY, rp.axis)
+      ramps.add(ramp)
+      b(tex).addRamp(ramp, rp.uvScale.coerceIn(0.05f, 2f))
+    }
+    bundle.checkpoints.sortedBy { it.index }.forEachIndexed { idx, cp ->
+      checkpoints.add(
+        ParkourCheckpoint(
+          index = cp.index.takeIf { it >= 0 } ?: idx,
+          label = cp.label,
+          section = cp.section,
+          x = cp.x,
+          y = cp.y,
+          z = cp.z,
+          respawnYawDeg = cp.respawnYawDeg,
+          halfSizeX = cp.halfSizeX.coerceIn(1.2f, 8f),
+          halfSizeZ = cp.halfSizeZ.coerceIn(1.2f, 8f),
+          isFinish = cp.isFinish,
+        ),
+      )
+    }
+  }
+
   private fun buildCourseGeometry() {
+    val rb = remoteBundle
+    if (rb != null) {
+      buildRemoteCourse(rb)
+      return
+    }
+    when (activeBuiltInCourseId) {
+      "dune_sprint" -> {
+        buildDuneSprintCourse()
+        return
+      }
+      "watchtower_run" -> {
+        buildWatchtowerCourse()
+        return
+      }
+    }
     // =========================================================================
     // SECTION 1 — BEGINNER (Z: 42 -> 14, elevation 0.0 -> 2.4m)
     // Flowing warm-up: start deck -> ramp -> easy jump -> Slide Tunnel #1 -> CP1
@@ -259,26 +408,97 @@ class ParkourCourseMap : WorldMap {
       )
     )
 
-    // Distant floating skyline silhouettes purely for exhilarating height & parallax
-    val wall = b(TexId.WALL_CONCRETE)
-    val dark = b(TexId.STEEL_DARK)
-    val orange = b(TexId.ACCENT_ORANGE)
-    val towers = arrayOf(
-      floatArrayOf(-38f, 26f, 14f, 28f, 14f),
-      floatArrayOf(-34f, -12f, 16f, 36f, 16f),
-      floatArrayOf(-24f, -48f, 18f, 30f, 16f),
-      floatArrayOf(12f, -56f, 22f, 26f, 18f),
-      floatArrayOf(46f, -36f, 14f, 40f, 16f),
-      floatArrayOf(48f, 6f, 16f, 26f, 16f),
-      floatArrayOf(38f, 34f, 18f, 24f, 14f),
-    )
-    for ((idx, t) in towers.withIndex()) {
-      val cx = t[0]; val cz = t[1]; val w = t[2]; val h = t[3]; val d = t[4]
-      val target = if (idx % 2 == 0) wall else dark
-      target.addBox(cx - w * 0.5f, -26f, cz - d * 0.5f, cx + w * 0.5f, h - 14f, cz + d * 0.5f, 0.14f, 0.78f, 0.82f, 0.86f)
-      if (idx % 2 == 0) {
-        orange.addBox(cx - w * 0.5f, h - 15.2f, cz - d * 0.5f, cx + w * 0.5f, h - 14.3f, cz + d * 0.5f, 0.25f, 0.95f, 0.95f, 0.95f)
-      }
-    }
+    // Desert canyon mesas & floating container pylons framing the course vista
+    WorldPropsBuilder.addSavannaMesaRing(::b, innerRadius = 64f, baseY = -28f, count = 12)
+    WorldPropsBuilder.addWatchtower(::b, cx = -20f, baseY = -14f, cz = -24f, deckY = 18f, deckSize = 4.6f)
+    WorldPropsBuilder.addShippingContainer(::b, null, -14.5f, -4f, 16f, 3.2f, 2.8f, 7.6f, TexId.CONTAINER_RUST)
+    WorldPropsBuilder.addShippingContainer(::b, null, 31f, 4f, -14f, 3.2f, 2.8f, 7.6f, TexId.CONTAINER_OLIVE)
+  }
+
+  /**
+   * Course 2 — DUNE SPRINT (Easy / Fast): wide ramps, smooth rhythm jumps & slide gates.
+   */
+  private fun buildDuneSprintCourse() {
+    // Start deck
+    solidBox(TexId.ROOF_DECK, -4.5f, -0.8f, 29.0f, 4.5f, 0.0f, 38.0f, 0.28f)
+    addOrangeEdge(-4.5f, 0.0f, 29.0f, 4.5f, 29.6f)
+    // Wide warm-up ramp up to 2.0m
+    val r1 = RampSurface(-3.5f, 3.5f, 22.0f, 29.0f, 0.0f, 2.0f, "Z-")
+    ramps.add(r1); b(TexId.ACCENT_ORANGE).addRamp(r1, 0.34f)
+    solidBox(TexId.CONTAINER_OLIVE, -4.5f, -0.8f, 14.5f, 4.5f, 2.0f, 22.0f, 0.30f)
+    addOrangeEdge(-4.5f, 2.0f, 14.5f, 4.5f, 15.1f)
+    checkpoints.add(ParkourCheckpoint(0, "CP 1", "BEGINNER", 0f, 2.0f, 18.0f, 0f))
+
+    // Wide easy hop to slide runway
+    solidBox(TexId.ROOF_DECK, -4.2f, -0.8f, 1.5f, 4.2f, 2.0f, 12.2f, 0.30f)
+    buildSlideGate(minX = -3.8f, maxX = 3.8f, baseY = 2.0f, minZ = 5.5f, maxZ = 8.6f, clearance = 1.44f)
+    checkpoints.add(ParkourCheckpoint(1, "CP 2", "INTERMEDIATE", 0f, 2.0f, 3.2f, 0f))
+
+    // Twin wide speed stepping containers
+    solidBox(TexId.CONTAINER_RUST, -4.0f, -0.4f, -8.5f, 4.0f, 2.6f, -1.0f, 0.30f)
+    addOrangeEdge(-4.0f, 2.6f, -8.5f, 4.0f, -7.9f)
+    val r2 = RampSurface(-3.2f, 3.2f, -15.5f, -8.5f, 2.6f, 4.4f, "Z-")
+    ramps.add(r2); b(TexId.ACCENT_ORANGE).addRamp(r2, 0.34f)
+    solidBox(TexId.ROOF_DECK, -4.6f, 0.4f, -21.5f, 4.6f, 4.4f, -15.5f, 0.28f)
+    checkpoints.add(ParkourCheckpoint(2, "CP 3", "FINALE", 0f, 4.4f, -18.5f, 0f))
+
+    // Grand finale dash deck & finish arch
+    solidBox(TexId.ROOF_DECK, -5.2f, 0.8f, -34.0f, 5.2f, 4.6f, -24.0f, 0.28f)
+    addOrangeEdge(-5.2f, 4.6f, -34.0f, 5.2f, -33.4f)
+    b(TexId.STEEL_DARK).addBox(-4.2f, 4.6f, -30.5f, -3.6f, 8.6f, -29.9f, 0.4f)
+    b(TexId.STEEL_DARK).addBox(3.6f, 4.6f, -30.5f, 4.2f, 8.6f, -29.9f, 0.4f)
+    b(TexId.ACCENT_ORANGE).addBox(-4.2f, 8.2f, -30.5f, 4.2f, 8.8f, -29.9f, 0.4f)
+    b(TexId.WHITE).addGroundPlane(-3.4f, -31.2f, 3.4f, -29.2f, 4.63f, 0.5f)
+    checkpoints.add(ParkourCheckpoint(3, "FINISH", "COMPLETE", 0f, 4.6f, -30.2f, 0f, 3.8f, 2.8f, isFinish = true))
+
+    WorldPropsBuilder.addSavannaMesaRing(::b, innerRadius = 60f, baseY = -24f, count = 12)
+    WorldPropsBuilder.addAcaciaTree(::b, -18f, -10f, 12f, height = 10f, canopyRadius = 5f)
+    WorldPropsBuilder.addAcaciaTree(::b, 19f, -10f, -10f, height = 11f, canopyRadius = 5.4f)
+  }
+
+  /**
+   * Course 3 — WATCHTOWER ASCENT (Hard): spiraling high-elevation precision jumps up to a savanna lookout.
+   */
+  private fun buildWatchtowerCourse() {
+    solidBox(TexId.ROOF_DECK, -4.0f, -0.8f, 29.0f, 4.0f, 0.0f, 38.0f, 0.28f)
+    addOrangeEdge(-4.0f, 0.0f, 29.0f, 4.0f, 29.5f)
+    // First climb ramp + container hop
+    val r1 = RampSurface(-2.6f, 2.6f, 21.5f, 29.0f, 0.0f, 2.2f, "Z-")
+    ramps.add(r1); b(TexId.ACCENT_ORANGE).addRamp(r1, 0.34f)
+    solidBox(TexId.CONTAINER_RUST, -3.2f, -0.4f, 14.2f, 3.2f, 2.2f, 21.5f, 0.30f)
+    checkpoints.add(ParkourCheckpoint(0, "CP 1", "BEGINNER", 0f, 2.2f, 16.5f, 0f))
+
+    // East precision offset climb
+    solidBox(TexId.CONTAINER_OLIVE, 5.2f, 0.2f, 8.2f, 11.4f, 3.4f, 13.8f, 0.32f)
+    addOrangeEdge(5.2f, 3.4f, 8.2f, 11.4f, 8.8f)
+    solidBox(TexId.ROOF_DECK, 4.8f, 1.0f, -1.5f, 11.8f, 4.4f, 5.5f, 0.30f)
+    buildSlideGate(minX = 5.4f, maxX = 11.2f, baseY = 4.4f, minZ = 0.8f, maxZ = 3.8f, clearance = 1.40f)
+    checkpoints.add(ParkourCheckpoint(1, "CP 2", "INTERMEDIATE", 8.3f, 4.4f, -0.2f, 0f))
+
+    // Narrow steel beam turning West across canyon gap
+    solidBox(TexId.STEEL_DARK, -4.5f, 3.4f, -5.2f, 8.5f, 4.8f, -3.4f, 0.35f)
+    solidBox(TexId.HAZARD_SLIDE, 1.0f, 4.8f, -5.2f, 2.2f, 5.65f, -3.4f, 0.45f)
+    solidBox(TexId.ROOF_DECK, -11.5f, 2.0f, -8.8f, -4.5f, 5.8f, -1.8f, 0.30f)
+    checkpoints.add(ParkourCheckpoint(2, "CP 3", "ADVANCED", -8.0f, 5.8f, -5.3f, 0f))
+
+    // High vertical stepped climb north
+    solidBox(TexId.CONTAINER_RUST, -11.0f, 3.0f, -16.8f, -5.0f, 6.8f, -11.5f, 0.32f)
+    val r2 = RampSurface(-10.0f, -6.0f, -23.5f, -16.8f, 6.8f, 8.8f, "Z-")
+    ramps.add(r2); b(TexId.ACCENT_ORANGE).addRamp(r2, 0.34f)
+    solidBox(TexId.ROOF_DECK, -11.5f, 4.5f, -29.5f, -4.5f, 8.8f, -23.5f, 0.28f)
+    checkpoints.add(ParkourCheckpoint(3, "CP 4", "FINALE", -8.0f, 8.8f, -26.5f, -90f))
+
+    // Summit Watchtower Finish Deck (Y = 10.2m!)
+    solidBox(TexId.WOOD_CRATE, -1.4f, 6.2f, -30.5f, 8.8f, 10.2f, -22.5f, 0.30f)
+    addOrangeEdge(-1.4f, 10.2f, -30.5f, -0.8f, -22.5f)
+    b(TexId.CANVAS_TENT).addBox(-1.6f, 13.8f, -30.7f, 9.0f, 14.2f, -22.3f, 0.25f)
+    b(TexId.WOOD_CRATE).addBox(-1.2f, 10.2f, -30.3f, -0.8f, 13.8f, -29.9f, 0.4f)
+    b(TexId.WOOD_CRATE).addBox(8.2f, 10.2f, -30.3f, 8.6f, 13.8f, -29.9f, 0.4f)
+    b(TexId.WOOD_CRATE).addBox(-1.2f, 10.2f, -23.1f, -0.8f, 13.8f, -22.7f, 0.4f)
+    b(TexId.WOOD_CRATE).addBox(8.2f, 10.2f, -23.1f, 8.6f, 13.8f, -22.7f, 0.4f)
+    b(TexId.WHITE).addGroundPlane(1.2f, -28.8f, 6.2f, -24.2f, 10.23f, 0.5f)
+    checkpoints.add(ParkourCheckpoint(4, "FINISH", "COMPLETE", 3.7f, 10.2f, -26.5f, -90f, 3.6f, 3.2f, isFinish = true))
+
+    WorldPropsBuilder.addSavannaMesaRing(::b, innerRadius = 64f, baseY = -26f, count = 14)
   }
 }

@@ -174,6 +174,9 @@ class WeaponViewModelRenderer {
     atlas: TextureAtlas,
     uMVP: Int, uModel: Int, uNormalMat: Int,
     uAlbedo: Int, uTint: Int, uSpec: Int, uShin: Int, uEmissive: Int, uMuzzleGlow: Int,
+    weaponTint: Triple<Float, Float, Float> = Triple(1f, 1f, 1f),
+    weaponSpecBoost: Float = 0f,
+    muzzleTint: Triple<Float, Float, Float> = Triple(1f, 0.85f, 0.40f),
   ) {
     GLES30.glUseProgram(program)
     // Clear depth buffer so pistol never clips into parkour arena walls
@@ -260,13 +263,14 @@ class WeaponViewModelRenderer {
       mesh: Mesh,
       mat: FloatArray,
       spec: Float = 0.55f, shin: Float = 48f, emissive: Float = 0f,
+      tint: Triple<Float, Float, Float> = Triple(1f, 1f, 1f),
     ) {
       Matrix.multiplyMM(mvpMat, 0, projMat, 0, mat, 0)
       extractNorm(mat, normMat)
       GLES30.glUniformMatrix4fv(uMVP, 1, false, mvpMat, 0)
       GLES30.glUniformMatrix4fv(uModel, 1, false, mat, 0)
       GLES30.glUniformMatrix3fv(uNormalMat, 1, false, normMat, 0)
-      GLES30.glUniform4f(uTint, 1f, 1f, 1f, 1f)
+      GLES30.glUniform4f(uTint, tint.first, tint.second, tint.third, 1f)
       GLES30.glUniform1f(uSpec, spec)
       GLES30.glUniform1f(uShin, shin)
       GLES30.glUniform1f(uEmissive, emissive)
@@ -278,18 +282,25 @@ class WeaponViewModelRenderer {
       ox: Float = 0f, oy: Float = 0f, oz: Float = 0f,
       rx: Float = 0f, rz: Float = 0f,
       spec: Float = 0.55f, shin: Float = 48f, emissive: Float = 0f,
+      tint: Triple<Float, Float, Float> = Triple(1f, 1f, 1f),
     ) {
       System.arraycopy(modelMat, 0, partMat, 0, 16)
       if (ox != 0f || oy != 0f || oz != 0f) Matrix.translateM(partMat, 0, ox, oy, oz)
       if (rx != 0f) Matrix.rotateM(partMat, 0, rx, 1f, 0f, 0f)
       if (rz != 0f) Matrix.rotateM(partMat, 0, rz, 0f, 0f, 1f)
-      drawMatrix(mesh, partMat, spec, shin, emissive)
+      drawMatrix(mesh, partMat, spec, shin, emissive, tint)
     }
 
-    // ---- 2. Draw Pistol Body + Mounted Optical Sight (preserved exact position!) ----
+    // ---- 2. Draw Pistol Body + Mounted Optical Sight (with equipped weapon finish!) ----
     val kickBack = recoilKick * 0.012f + rackKick * 0.010f
-    drawPart(pistolModel.opaque, oz = kickBack, spec = 0.62f, shin = 56f)
-    drawPart(opticModel.opaque, oz = kickBack, spec = 0.72f, shin = 64f)
+    drawPart(
+      pistolModel.opaque,
+      oz = kickBack,
+      spec = (0.62f + weaponSpecBoost).coerceAtMost(1.0f),
+      shin = 56f + weaponSpecBoost * 40f,
+      tint = weaponTint,
+    )
+    drawPart(opticModel.opaque, oz = kickBack, spec = 0.72f, shin = 64f, tint = weaponTint)
 
     // Right hand stays locked around the pistol grip
     drawPart(rightHandMesh, spec = 0.16f, shin = 14f)
@@ -418,9 +429,9 @@ class WeaponViewModelRenderer {
       emissive = 2.0f,
     )
 
-    // ---- 6. Muzzle Flash Burst ----
+    // ---- 6. Muzzle Flash Burst (tinted by equipped VFX cosmetic!) ----
     if (muzzleFlashTimer > 0f && !isReloading) {
-      drawPart(muzzleFlashMesh, ox = 0f, oy = muzzleY, oz = muzzleZ, emissive = 2.4f)
+      drawPart(muzzleFlashMesh, ox = 0f, oy = muzzleY, oz = muzzleZ, emissive = 2.4f, tint = muzzleTint)
     }
     GLES30.glUniform1f(uMuzzleGlow, 0f)
   }

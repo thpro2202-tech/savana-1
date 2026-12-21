@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import WebSocket from 'ws';
+import { execLocalCliSync, spawnLocalCli, terminateChildProcessTree } from '../scripts/local-cli';
 
 function getAvailablePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -25,9 +26,19 @@ function getAvailablePort(): Promise<number> {
   });
 }
 
-async function waitForHealth(baseUrl: string, timeoutMs = 30_000): Promise<void> {
+async function waitForHealth(
+  baseUrl: string,
+  timeoutMs = 30_000,
+  workerProc?: ChildProcess,
+  logs?: string[]
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (workerProc && (workerProc.exitCode !== null || workerProc.signalCode !== null)) {
+      throw new Error(
+        `wrangler dev exited prematurely (code=${workerProc.exitCode}, signal=${workerProc.signalCode}).\n${logs?.join('') ?? ''}`
+      );
+    }
     try {
       const res = await fetch(`${baseUrl}/health`);
       if (res.ok) return;
@@ -36,7 +47,7 @@ async function waitForHealth(baseUrl: string, timeoutMs = 30_000): Promise<void>
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error(`Timed out waiting for ${baseUrl}/health`);
+  throw new Error(`Timed out waiting for ${baseUrl}/health.\n${logs?.join('') ?? ''}`);
 }
 
 function connectWs(url: string, token: string): Promise<{ ws: WebSocket; messages: Array<Record<string, unknown>> }> {
@@ -93,42 +104,33 @@ test('End-to-end backend HTTP, D1, and 2-client WebSocket Durable Object suite',
   const logs: string[] = [];
 
   try {
-    const wranglerBin = `${process.cwd()}/node_modules/.bin/wrangler`;
-    execFileSync(
-      wranglerBin,
-      ['d1', 'migrations', 'apply', 'savanna-strike-db', '--local', '--persist-to', tempPersistDir],
-      {
-        cwd: process.cwd(),
-        env: { ...process.env, CI: 'true' },
-        stdio: 'pipe',
-      }
-    );
+    execLocalCliSync('wrangler', [
+      'd1',
+      'migrations',
+      'apply',
+      'savanna-strike-db',
+      '--local',
+      '--persist-to',
+      tempPersistDir,
+    ]);
 
-    workerProc = spawn(
-      wranglerBin,
-      [
-        'dev',
-        '--local',
-        '--port',
-        String(port),
-        '--ip',
-        '127.0.0.1',
-        '--persist-to',
-        tempPersistDir,
-        '--var',
-        `JWT_SECRET:${ephemeralSecret}`,
-      ],
-      {
-        cwd: process.cwd(),
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
-    );
+    workerProc = spawnLocalCli('wrangler', [
+      'dev',
+      '--local',
+      '--port',
+      String(port),
+      '--ip',
+      '127.0.0.1',
+      '--persist-to',
+      tempPersistDir,
+      '--var',
+      `JWT_SECRET:${ephemeralSecret}`,
+    ]);
 
     workerProc.stdout?.on('data', (chunk: Buffer) => logs.push(chunk.toString()));
     workerProc.stderr?.on('data', (chunk: Buffer) => logs.push(chunk.toString()));
 
-    await waitForHealth(baseUrl);
+    await waitForHealth(baseUrl, 30_000, workerProc, logs);
 
     // 1. Health check
     const healthRes = await fetch(`${baseUrl}/health`);
@@ -459,23 +461,14 @@ test('End-to-end backend HTTP, D1, and 2-client WebSocket Durable Object suite',
     assert.ok(usage.counters.roomsCreated >= 1);
     assert.ok(usage.counters.matchesCompleted >= 1);
     assert.equal(usage.freeTierLimits.workerRequestsPerDay, 100_000);
-  } finally {
-    if (workerProc && workerProc.pid) {
-      workerProc.stdout?.destroy();
-      workerProc.stderr?.destroy();
-      try {
-        process.kill(-workerProc.pid, 'SIGTERM');
-      } catch {
-        // ignore if already exited
-      }
-      await new Promise((r) => setTimeout(r, 300));
-      try {
-        process.kill(-workerProc.pid, 'SIGKILL');
-      } catch {
-        // ignore if already exited
-      }
+  } catch (err) {
+    if (logs.length > 0) {
+      console.error('Worker logs on failure:\n', logs.join(''));
     }
-    fs.rmSync(tempPersistDir, { recursive: true, force: true });
+    throw err;
+  } finally {
+    await terminateChildProcessTree(workerProc);
+    fs.rmSync(tempPersistDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     if (logs.length > 0 && process.env.DEBUG_WRANGLER_LOGS === '1') {
       console.log(logs.join(''));
     }

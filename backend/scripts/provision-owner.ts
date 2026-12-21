@@ -1,6 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import path from 'node:path';
 import { OFFICIAL_OWNER_EMAIL_NORM } from '../src/security';
+import { execLocalCliSync } from './local-cli';
 
 function parseArgs(): { targetFlag: '--local' | '--remote'; persistTo: string | null } {
   const args = process.argv.slice(2);
@@ -18,8 +17,6 @@ function runD1SqlBatch(
   targetFlag: '--local' | '--remote',
   persistTo: string | null
 ): Array<Array<Record<string, unknown>>> {
-  const backendDir = path.resolve(import.meta.dirname, '..');
-  const wranglerBin = path.join(backendDir, 'node_modules', '.bin', 'wrangler');
   const cmdArgs = [
     'd1',
     'execute',
@@ -31,13 +28,7 @@ function runD1SqlBatch(
     sql,
   ];
 
-  const stdout = execFileSync(wranglerBin, cmdArgs, {
-    cwd: backendDir,
-    env: { ...process.env, CI: 'true' },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
+  const { stdout } = execLocalCliSync('wrangler', cmdArgs);
   const parsed = JSON.parse(stdout) as Array<{ results?: Array<Record<string, unknown>> }>;
   return parsed.map((entry) => entry.results ?? []);
 }

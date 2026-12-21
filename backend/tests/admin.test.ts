@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { promisify } from 'node:util';
 import WebSocket from 'ws';
-
-const execFileAsync = promisify(execFile);
+import {
+  execLocalCliAsync,
+  execLocalCliSync,
+  spawnLocalCli,
+  terminateChildProcessTree,
+} from '../scripts/local-cli';
 
 const OFFICIAL_OWNER_EMAIL = 'thpro2202@gmail.com';
 
@@ -30,9 +33,19 @@ function getAvailablePort(): Promise<number> {
   });
 }
 
-async function waitForHealth(baseUrl: string, timeoutMs = 30_000): Promise<void> {
+async function waitForHealth(
+  baseUrl: string,
+  timeoutMs = 30_000,
+  workerProc?: ChildProcess,
+  logs?: string[]
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (workerProc && (workerProc.exitCode !== null || workerProc.signalCode !== null)) {
+      throw new Error(
+        `wrangler dev exited prematurely (code=${workerProc.exitCode}, signal=${workerProc.signalCode}).\n${logs?.join('') ?? ''}`
+      );
+    }
     try {
       const res = await fetch(`${baseUrl}/health`);
       if (res.ok) return;
@@ -41,7 +54,7 @@ async function waitForHealth(baseUrl: string, timeoutMs = 30_000): Promise<void>
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error(`Timed out waiting for ${baseUrl}/health`);
+  throw new Error(`Timed out waiting for ${baseUrl}/health.\n${logs?.join('') ?? ''}`);
 }
 
 function connectWs(
@@ -109,56 +122,37 @@ test('Exclusive owner admin access, RBAC, ban enforcement, room closure, moderat
   const logs: string[] = [];
 
   try {
-    const wranglerBin = `${process.cwd()}/node_modules/.bin/wrangler`;
-    const tsxBin = `${process.cwd()}/node_modules/.bin/tsx`;
-
-    execFileSync(
-      wranglerBin,
-      ['d1', 'migrations', 'apply', 'savanna-strike-db', '--local', '--persist-to', tempPersistDir],
-      {
-        cwd: process.cwd(),
-        env: { ...process.env, CI: 'true' },
-        stdio: 'pipe',
-      }
-    );
+    execLocalCliSync('wrangler', [
+      'd1',
+      'migrations',
+      'apply',
+      'savanna-strike-db',
+      '--local',
+      '--persist-to',
+      tempPersistDir,
+    ]);
 
     // Provisioning before owner registration MUST fail closed
     assert.throws(() => {
-      execFileSync(
-        tsxBin,
-        ['scripts/provision-owner.ts', '--local', '--persist-to', tempPersistDir],
-        {
-          cwd: process.cwd(),
-          env: { ...process.env, CI: 'true' },
-          stdio: 'pipe',
-        }
-      );
+      execLocalCliSync('tsx', ['scripts/provision-owner.ts', '--local', '--persist-to', tempPersistDir]);
     });
 
-    workerProc = spawn(
-      wranglerBin,
-      [
-        'dev',
-        '--local',
-        '--port',
-        String(port),
-        '--ip',
-        '127.0.0.1',
-        '--persist-to',
-        tempPersistDir,
-        '--var',
-        `JWT_SECRET:${ephemeralSecret}`,
-      ],
-      {
-        cwd: process.cwd(),
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
-    );
+    workerProc = spawnLocalCli('wrangler', [
+      'dev',
+      '--local',
+      '--port',
+      String(port),
+      '--ip',
+      '127.0.0.1',
+      '--persist-to',
+      tempPersistDir,
+      '--var',
+      `JWT_SECRET:${ephemeralSecret}`,
+    ]);
     workerProc.stdout?.on('data', (chunk: Buffer) => logs.push(chunk.toString()));
     workerProc.stderr?.on('data', (chunk: Buffer) => logs.push(chunk.toString()));
 
-    await waitForHealth(baseUrl);
+    await waitForHealth(baseUrl, 30_000, workerProc, logs);
 
     // Dashboard shell HTML, CSS, JS render cleanly with Persian RTL default + English LTR + strict CSP
     const htmlRes = await fetch(`${baseUrl}/admin`);
@@ -285,23 +279,16 @@ test('Exclusive owner admin access, RBAC, ban enforcement, room closure, moderat
 
     // Database trigger prevents ANY non-owner account from ever receiving role = 'admin'
     await assert.rejects(() =>
-      execFileAsync(
-        wranglerBin,
-        [
-          'd1',
-          'execute',
-          'savanna-strike-db',
-          '--local',
-          '--persist-to',
-          tempPersistDir,
-          '--command',
-          `UPDATE users SET role = 'admin' WHERE id = '${p1.user.id}';`,
-        ],
-        {
-          cwd: process.cwd(),
-          env: { ...process.env, CI: 'true' },
-        }
-      )
+      execLocalCliAsync('wrangler', [
+        'd1',
+        'execute',
+        'savanna-strike-db',
+        '--local',
+        '--persist-to',
+        tempPersistDir,
+        '--command',
+        `UPDATE users SET role = 'admin' WHERE id = '${p1.user.id}';`,
+      ])
     );
 
     const regP2 = await fetch(`${baseUrl}/auth/register`, {
@@ -328,22 +315,19 @@ test('Exclusive owner admin access, RBAC, ban enforcement, room closure, moderat
     assert.equal(pkRes.status, 200);
 
     // Run secure one-time server-side owner provisioning script (no password in source)
-    const { stdout: provisionOut } = await execFileAsync(
-      tsxBin,
-      ['scripts/provision-owner.ts', '--local', '--persist-to', tempPersistDir],
-      {
-        cwd: process.cwd(),
-        env: { ...process.env, CI: 'true' },
-        encoding: 'utf8',
-      }
-    );
+    const { stdout: provisionOut } = await execLocalCliAsync('tsx', [
+      'scripts/provision-owner.ts',
+      '--local',
+      '--persist-to',
+      tempPersistDir,
+    ]);
     const provisionParsed = JSON.parse(provisionOut) as { ok: boolean; ownerEmail: string; role: string };
     assert.equal(provisionParsed.ok, true);
     assert.equal(provisionParsed.ownerEmail, OFFICIAL_OWNER_EMAIL);
     assert.equal(provisionParsed.role, 'admin');
 
     // Ensure local Miniflare HTTP server is ready after external D1 file write
-    await waitForHealth(baseUrl);
+    await waitForHealth(baseUrl, 30_000, workerProc, logs);
 
     // Owner logs in using normalized email (mixed case to test normalization)
     const ownerLoginRes = await fetch(`${baseUrl}/auth/login`, {
@@ -590,21 +574,7 @@ test('Exclusive owner admin access, RBAC, ban enforcement, room closure, moderat
     console.error('Worker logs on failure:\n', logs.join(''));
     throw err;
   } finally {
-    if (workerProc && workerProc.pid) {
-      workerProc.stdout?.destroy();
-      workerProc.stderr?.destroy();
-      try {
-        process.kill(-workerProc.pid, 'SIGTERM');
-      } catch {
-        // ignore
-      }
-      await new Promise((r) => setTimeout(r, 300));
-      try {
-        process.kill(-workerProc.pid, 'SIGKILL');
-      } catch {
-        // ignore
-      }
-    }
-    fs.rmSync(tempPersistDir, { recursive: true, force: true });
+    await terminateChildProcessTree(workerProc);
+    fs.rmSync(tempPersistDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

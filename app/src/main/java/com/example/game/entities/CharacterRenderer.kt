@@ -96,6 +96,18 @@ class CharacterRenderer {
     uMVP: Int, uModel: Int, uNormalMat: Int,
     uTint: Int, uAlbedo: Int, uSpec: Int, uShin: Int, uEmissive: Int,
   ) {
+    val variantTint: Triple<Float, Float, Float> = when (e.variant) {
+      com.example.game.modes.EnemyVariant.ALLY -> Triple(0.28f, 0.56f, 0.96f)
+      com.example.game.modes.EnemyVariant.ZOMBIE_SHAMBLER -> Triple(0.36f, 0.62f, 0.34f)
+      com.example.game.modes.EnemyVariant.ZOMBIE_RUNNER -> Triple(0.48f, 0.80f, 0.28f)
+      com.example.game.modes.EnemyVariant.ZOMBIE_BRUTE -> Triple(0.22f, 0.48f, 0.28f)
+      com.example.game.modes.EnemyVariant.BOSS_TITAN -> when (e.bossStage) {
+        3 -> Triple(0.92f, 0.18f, 0.18f)
+        2 -> Triple(0.86f, 0.36f, 0.14f)
+        else -> Triple(0.32f, 0.16f, 0.24f)
+      }
+      com.example.game.modes.EnemyVariant.STANDARD -> Triple(1f, 1f, 1f)
+    }
     drawArticulated(
       x = e.x, y = e.y, z = e.z,
       yawDeg = e.yawDeg,
@@ -115,6 +127,8 @@ class CharacterRenderer {
       leanRollDeg = e.leanRollDeg,
       strafeFactor = e.strafeFactor,
       upperTwistDeg = e.upperTwistDeg,
+      scaleMult = e.scaleMult,
+      bodyTint = variantTint,
       vpMatrix = vpMatrix, atlas = atlas,
       uMVP = uMVP, uModel = uModel, uNormalMat = uNormalMat,
       uTint = uTint, uAlbedo = uAlbedo, uSpec = uSpec, uShin = uShin, uEmissive = uEmissive,
@@ -196,6 +210,8 @@ class CharacterRenderer {
     leanRollDeg: Float = 0f,
     strafeFactor: Float = 0f,
     upperTwistDeg: Float = 0f,
+    scaleMult: Float = 1f,
+    bodyTint: Triple<Float, Float, Float> = Triple(1f, 1f, 1f),
   ) {
     var bodyBob = sin(phase) * 0.022f
     var torsoPitch = 0f
@@ -317,8 +333,11 @@ class CharacterRenderer {
     }
 
     Matrix.setIdentityM(modelMat, 0)
-    Matrix.translateM(modelMat, 0, x, y + bodyBob, z)
+    Matrix.translateM(modelMat, 0, x, y + bodyBob * scaleMult, z)
     Matrix.rotateM(modelMat, 0, yawDeg, 0f, 1f, 0f)
+    if (scaleMult != 1f) {
+      Matrix.scaleM(modelMat, 0, scaleMult, scaleMult, scaleMult)
+    }
     if (knockedDown) {
       Matrix.translateM(modelMat, 0, 0f, 0.16f, 0f)
       Matrix.rotateM(modelMat, 0, 88f, 1f, 0f, 0f)
@@ -363,15 +382,16 @@ class CharacterRenderer {
     }
 
     val (ar, ag, ab) = accentColor
-    drawPart(torsoMesh, 0f, 0.78f, 0f)
-    drawPart(headMesh, 0f, 1.38f, 0f)
+    val (br, bg, bb) = bodyTint
+    drawPart(torsoMesh, 0f, 0.78f, 0f, tintR = br, tintG = bg, tintB = bb)
+    drawPart(headMesh, 0f, 1.38f, 0f, tintR = br * 0.45f + 0.55f, tintG = bg * 0.45f + 0.55f, tintB = bb * 0.45f + 0.55f)
     drawPart(visorMesh, 0f, 1.38f, 0f, tintR = ar, tintG = ag, tintB = ab, spec = 0.75f, shin = 64f)
 
-    drawPart(legMesh, -0.13f, 0.76f, 0f, rx = lLegRx, rz = lLegRz)
-    drawPart(legMesh, 0.13f, 0.76f, 0f, rx = rLegRx, rz = rLegRz)
+    drawPart(legMesh, -0.13f, 0.76f, 0f, rx = lLegRx, rz = lLegRz, tintR = br, tintG = bg, tintB = bb)
+    drawPart(legMesh, 0.13f, 0.76f, 0f, rx = rLegRx, rz = rLegRz, tintR = br, tintG = bg, tintB = bb)
 
-    drawPart(armMesh, -0.31f, 1.24f, 0f, rx = lArmRx, rz = -8f)
-    drawPart(armMesh, 0.31f, 1.24f, 0f, rx = rArmRx, rz = 8f)
+    drawPart(armMesh, -0.31f, 1.24f, 0f, rx = lArmRx, rz = -8f, tintR = br, tintG = bg, tintB = bb)
+    drawPart(armMesh, 0.31f, 1.24f, 0f, rx = rArmRx, rz = 8f, tintR = br, tintG = bg, tintB = bb)
 
     // Held optical pistol pointing forward (kicks upward slightly when firing)
     drawPart(pistolPropMesh, 0.25f, 1.15f + (if (isShooting) 0.05f else 0f), -0.34f, rx = shootKick * 0.7f, spec = 0.65f, shin = 52f)

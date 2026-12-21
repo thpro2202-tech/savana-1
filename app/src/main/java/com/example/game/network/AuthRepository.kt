@@ -68,6 +68,8 @@ class AuthRepository(
             displayName = body.user.displayName,
             preferredLang = body.user.preferredLang,
             avatarAccent = body.user.avatarAccent,
+            role = body.user.role,
+            isOwner = body.user.isOwner,
           )
           tokenVault.saveUserSummary(dto)
           val authed = AuthSessionState.Authenticated(
@@ -157,12 +159,15 @@ class AuthRepository(
   }
 
   fun updateCachedUser(profile: ProfileDto, stats: PlayerStatsDto? = null) {
+    val existing = (_session.value as? AuthSessionState.Authenticated)?.user
     val updated = AuthUserDto(
       id = profile.userId,
       username = profile.username,
       displayName = profile.displayName,
       preferredLang = profile.preferredLang,
       avatarAccent = profile.avatarAccent,
+      role = existing?.role ?: "player",
+      isOwner = existing?.isOwner ?: false,
     )
     tokenVault.saveUserSummary(updated)
     val currentStats = stats ?: (_session.value as? AuthSessionState.Authenticated)?.stats ?: PlayerStatsDto()

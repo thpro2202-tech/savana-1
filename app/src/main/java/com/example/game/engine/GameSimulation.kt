@@ -4,17 +4,30 @@ import com.example.game.ai.EnemyAgent
 import com.example.game.ai.EnemyShotEvent
 import com.example.game.ai.ParkourNavGraph
 import com.example.game.audio.SoundEngine
+import com.example.game.content.RemoteGameConfigDto
+import com.example.game.content.RemoteMapBundleDto
 import com.example.game.entities.RemotePlayerAgent
 import com.example.game.input.SmartShootController
 import com.example.game.model.EnemyDifficulty
 import com.example.game.model.GameMode
 import com.example.game.model.GamePhase
 import com.example.game.model.GameSettings
+import com.example.game.model.HudMinimapDot
 import com.example.game.model.HudSnapshot
 import com.example.game.model.PistolSpec
 import com.example.game.model.SettingsStore
+import com.example.game.model.TimeOfDayPreset
+import com.example.game.model.WeatherType
+import com.example.game.modes.EnemyVariant
+import com.example.game.modes.ExtremeGameMode
+import com.example.game.modes.ExtremeMatchResult
+import com.example.game.modes.MatchMedal
+import com.example.game.modes.WeaponArchetype
 import com.example.game.network.IncomingRoomEvent
 import com.example.game.network.WsPlayerDto
+import com.example.game.offline.ActiveCosmetics
+import com.example.game.offline.ShooterMissionDef
+import com.example.game.world.ArenaMapId
 import com.example.game.world.ParkourArenaMap
 import com.example.game.world.ParkourCourseMap
 import com.example.game.world.WorldMap
@@ -90,6 +103,24 @@ class GameSimulation(
 
   val activeMap: WorldMap get() = if (mode == GameMode.PARKOUR) parkourMap else map
 
+  // Live CMS configuration & deferred menu-safe remote map state
+  @Volatile var worldGeometryDirty: Boolean = false
+  @Volatile var remoteConfig: RemoteGameConfigDto = RemoteGameConfigDto()
+    private set
+  private val remoteMapLock = Any()
+  @Volatile private var hasPendingRemoteMaps = false
+  private var pendingParkourBundle: RemoteMapBundleDto? = null
+  private var pendingShooterBundle: RemoteMapBundleDto? = null
+  private var appliedParkourBundle: RemoteMapBundleDto? = null
+  private var appliedShooterBundle: RemoteMapBundleDto? = null
+
+  private val effectiveMagSize: Int
+    get() = if (activeExtremeMode != null) activeWeapon.magSize else remoteConfig.pistolMagSize
+  private val effectiveFireInterval: Float
+    get() = if (activeExtremeMode != null) activeWeapon.fireIntervalSec else remoteConfig.pistolFireIntervalSec
+  private val effectiveReloadTime: Float
+    get() = if (activeExtremeMode != null) activeWeapon.reloadTimeSec else remoteConfig.pistolReloadTimeSec
+
   // Inputs written from UI thread
   @Volatile var moveX: Float = 0f
   @Volatile var moveY: Float = 0f
@@ -159,6 +190,34 @@ class GameSimulation(
   var threatAngleDeg = 0f
   var statusHint: String? = null
   var statusHintTimer = 0f
+
+  // Active offline cosmetics, mission objectives & course selection
+  @Volatile var activeCosmetics: ActiveCosmetics = ActiveCosmetics()
+  @Volatile var activeMission: ShooterMissionDef? = null
+  @Volatile var activeCourseId: String = "canyon_containers"
+  @Volatile var onCombatStat: ((killAdded: Boolean, headshot: Boolean, targetHit: Boolean) -> Unit)? = null
+  @Volatile var onMissionComplete: ((missionId: String, elapsedSec: Float, kills: Int, targets: Int) -> Unit)? = null
+  @Volatile var onCourseComplete: ((courseId: String, elapsedSec: Float) -> Unit)? = null
+  var playerHp: Int = 100
+  var playerMaxHp: Int = 100
+  var missionTimeSec: Float = 0f
+
+  // Extreme Modes (12 playable modes across 8 maps) state
+  @Volatile var activeExtremeMode: ExtremeGameMode? = null
+  @Volatile var activeWeapon: WeaponArchetype = WeaponArchetype.PISTOL
+  var weaponTierIndex: Int = 0
+  var matchTimeRemainingSec: Float = 0f
+  var teamBlueScore: Int = 0
+  var teamRedScore: Int = 0
+  var scoreLimit: Int = 0
+  var waveNumber: Int = 0
+  var waveTotal: Int = 0
+  var shotsFired: Int = 0
+  var shotsHit: Int = 0
+  private var extremeMatchFinished: Boolean = false
+  private var allyScoreTickAccum: Float = 0f
+  private var domTickAccum: Float = 0f
+  @Volatile var onExtremeMatchComplete: ((ExtremeMatchResult) -> Unit)? = null
 
   // Automatic respawn & brief spawn protection (Shooter mode)
   var playerRespawnTimer = 0f
@@ -264,7 +323,82 @@ class GameSimulation(
     }
   }
 
+  fun queueRemoteContent(
+    config: RemoteGameConfigDto,
+    parkourBundle: RemoteMapBundleDto?,
+    shooterBundle: RemoteMapBundleDto?,
+  ) {
+    remoteConfig = config.sanitized()
+    synchronized(remoteMapLock) {
+      pendingParkourBundle = parkourBundle
+      pendingShooterBundle = shooterBundle
+      hasPendingRemoteMaps = true
+    }
+  }
+
+  fun consumePendingRemoteMaps(rebuildGlMeshes: Boolean = false): Boolean {
+    if (phase != GamePhase.MENU || !hasPendingRemoteMaps) return false
+    val pBundle: RemoteMapBundleDto?
+    val sBundle: RemoteMapBundleDto?
+    synchronized(remoteMapLock) {
+      if (!hasPendingRemoteMaps) return false
+      pBundle = pendingParkourBundle
+      sBundle = pendingShooterBundle
+      hasPendingRemoteMaps = false
+    }
+
+    var shooterChanged = false
+    var parkourChanged = false
+
+    val desiredParkourKey = pBundle?.mapKey ?: "default"
+    if (parkourMap.courseId != desiredParkourKey || pBundle !== appliedParkourBundle) {
+      appliedParkourBundle = pBundle
+      parkourMap.setRemoteBundle(pBundle)
+      parkourChanged = true
+    }
+
+    val desiredShooterKey = sBundle?.mapKey ?: "default"
+    if (map.mapKey != desiredShooterKey || sBundle !== appliedShooterBundle) {
+      appliedShooterBundle = sBundle
+      map.setRemoteBundle(sBundle)
+      if (sBundle != null) {
+        navGraph.replaceFromRemote(sBundle.navGraph, map.playerSpawn, map.halfW, map.halfL)
+      } else {
+        navGraph.resetToDefault()
+      }
+      rebuildEnemies(settings.difficulty)
+      shooterChanged = true
+    }
+
+    if (shooterChanged || parkourChanged) {
+      if (rebuildGlMeshes) {
+        if (shooterChanged) map.buildGeometry()
+        if (parkourChanged) parkourMap.buildGeometry()
+        worldGeometryDirty = false
+      } else {
+        worldGeometryDirty = true
+      }
+    }
+    return shooterChanged || parkourChanged
+  }
+
   fun startShooterMode() {
+    consumePendingRemoteMaps(rebuildGlMeshes = false)
+    activeMission = null
+    activeExtremeMode = null
+    activeWeapon = WeaponArchetype.PISTOL
+    mode = GameMode.SHOOTER
+    remotePlayers.clear()
+    multiplayerEventsQueue = null
+    startRun()
+  }
+
+  fun startShooterMission(mission: ShooterMissionDef) {
+    consumePendingRemoteMaps(rebuildGlMeshes = false)
+    activeMission = mission
+    activeExtremeMode = null
+    activeWeapon = WeaponArchetype.PISTOL
+    settings = settings.copy(difficulty = mission.difficulty)
     mode = GameMode.SHOOTER
     remotePlayers.clear()
     multiplayerEventsQueue = null
@@ -272,10 +406,65 @@ class GameSimulation(
   }
 
   fun startParkourMode() {
+    consumePendingRemoteMaps(rebuildGlMeshes = false)
+    activeExtremeMode = null
+    activeWeapon = WeaponArchetype.PISTOL
     mode = GameMode.PARKOUR
     remotePlayers.clear()
     multiplayerEventsQueue = null
     startRun()
+  }
+
+  fun startParkourCourse(courseId: String) {
+    activeCourseId = courseId
+    activeExtremeMode = null
+    activeWeapon = WeaponArchetype.PISTOL
+    parkourMap.selectBuiltInCourse(courseId)
+    worldGeometryDirty = true
+    mode = GameMode.PARKOUR
+    remotePlayers.clear()
+    multiplayerEventsQueue = null
+    startRun()
+  }
+
+  fun startExtremeMode(extremeMode: ExtremeGameMode, mapId: ArenaMapId = ArenaMapId.byNameOrDefault(extremeMode.recommendedMapId)) {
+    consumePendingRemoteMaps(rebuildGlMeshes = false)
+    activeMission = null
+    activeExtremeMode = extremeMode
+    activeWeapon = extremeMode.defaultWeapon
+    weaponTierIndex = 0
+    extremeMatchFinished = false
+    remotePlayers.clear()
+    multiplayerEventsQueue = null
+
+    if (extremeMode.isParkourBased) {
+      val courseKey = if (extremeMode == ExtremeGameMode.PARKOUR_EXTREME) "sky_towers" else "sunset_run"
+      activeCourseId = courseKey
+      parkourMap.selectBuiltInCourse(courseKey)
+      parkourMap.populateMovingPlatforms(enableExtreme = true)
+      map.selectArenaMap(mapId)
+      worldGeometryDirty = true
+      mode = GameMode.PARKOUR
+    } else {
+      map.selectArenaMap(mapId)
+      worldGeometryDirty = true
+      mode = GameMode.SHOOTER
+    }
+    startRun()
+  }
+
+  fun cycleTrainingWeapon() {
+    if (activeExtremeMode != ExtremeGameMode.TRAINING_RANGE) return
+    val ladder = WeaponArchetype.gunGameLadder
+    weaponTierIndex = (weaponTierIndex + 1) % ladder.size
+    activeWeapon = ladder[weaponTierIndex]
+    magAmmo = activeWeapon.magSize
+    reserveAmmo = activeWeapon.reserveSize * 4
+    reloadTimer = 0f
+    fireCooldown = 0f
+    sound.playAmmoPickup()
+    showHint(activeWeapon.labelEn)
+    publishSnapshot(60)
   }
 
   fun startMultiplayerMode(
@@ -283,6 +472,8 @@ class GameSimulation(
     initialPlayers: List<WsPlayerDto>,
     eventsQueue: ConcurrentLinkedQueue<IncomingRoomEvent>,
   ) {
+    activeExtremeMode = null
+    activeWeapon = WeaponArchetype.PISTOL
     multiplayerLocalUserId = localUserId
     multiplayerEventsQueue = eventsQueue
     mode = GameMode.MULTIPLAYER
@@ -301,10 +492,11 @@ class GameSimulation(
 
   fun startRun() {
     val spawn = activeMap.playerSpawn
+    val startYaw = if (mode == GameMode.PARKOUR) parkourMap.spawnYawDeg else map.spawnYawDeg
     playerX = spawn.x
     playerY = spawn.y
     playerZ = spawn.z
-    yawDeg = 0f
+    yawDeg = startYaw
     pitchDeg = 0f
     velX = 0f; velY = 0f; velZ = 0f
     eyeHeight = 1.66f
@@ -321,12 +513,45 @@ class GameSimulation(
     recoilKick = 0f
     recoilPitchAccum = 0f
     recoilYawAccum = 0f
-    magAmmo = PistolSpec.MAG_SIZE
-    reserveAmmo = PistolSpec.MAX_RESERVE
+    magAmmo = effectiveMagSize
+    val ext = activeExtremeMode
+    reserveAmmo = when (ext) {
+      ExtremeGameMode.HARDCORE_SURVIVAL -> activeWeapon.magSize * 3
+      ExtremeGameMode.TRAINING_RANGE -> 999
+      null -> PistolSpec.MAX_RESERVE
+      else -> activeWeapon.reserveSize
+    }
     reloadTimer = 0f
     fireCooldown = 0f
     targetsHit = 0
     enemiesDefeated = 0
+    missionTimeSec = 0f
+    shotsFired = 0
+    shotsHit = 0
+    teamBlueScore = 0
+    teamRedScore = 0
+    allyScoreTickAccum = 0f
+    domTickAccum = 0f
+    extremeMatchFinished = false
+    matchTimeRemainingSec = ext?.matchDurationSec ?: 0f
+    scoreLimit = ext?.scoreLimit ?: 0
+    waveNumber = if (ext == ExtremeGameMode.SURVIVAL || ext == ExtremeGameMode.ZOMBIE_APOCALYPSE || ext == ExtremeGameMode.HARDCORE_SURVIVAL) 1 else 0
+    waveTotal = when (ext) {
+      ExtremeGameMode.SURVIVAL -> ext.scoreLimit
+      ExtremeGameMode.ZOMBIE_APOCALYPSE -> ext.scoreLimit
+      ExtremeGameMode.HARDCORE_SURVIVAL -> ext.scoreLimit
+      else -> 0
+    }
+    val m = activeMission
+    playerMaxHp = when {
+      ext == ExtremeGameMode.HARDCORE_SURVIVAL -> 70
+      ext == ExtremeGameMode.BOSS_CHALLENGE -> 150
+      ext == ExtremeGameMode.ZOMBIE_APOCALYPSE -> 130
+      ext != null -> 120
+      m != null -> m.playerMaxHp
+      else -> 100
+    }
+    playerHp = playerMaxHp
     isTargeted = false
     threatAngleDeg = 0f
     hitMarkerAlpha = 0f
@@ -343,28 +568,112 @@ class GameSimulation(
 
     if (mode == GameMode.PARKOUR) {
       activeCheckpointIndex = 0
-      courseSection = "BEGINNER"
+      courseSection = parkourMap.checkpoints.firstOrNull()?.section ?: "BEGINNER"
       courseTimeSec = 0f
       courseTimerStarted = false
       isNewBestTime = false
       respawnX = spawn.x
       respawnY = spawn.y
       respawnZ = spawn.z
-      respawnYawDeg = 0f
+      respawnYawDeg = parkourMap.spawnYawDeg
       for (cp in parkourMap.checkpoints) cp.reached = false
-      showHint("BEGINNER")
+      showHint(ext?.titleEn ?: "BEGINNER")
     } else if (mode == GameMode.MULTIPLAYER) {
       enemies.clear()
       for (t in map.targets) { t.knockedDown = false; t.tiltAngle = 0f; t.resetTimer = 0f }
       for (p in map.ammoPads) { p.active = true; p.respawnTimer = 0f }
       spawnProtectionTimer = SPAWN_PROTECTION_SEC
     } else {
-      rebuildEnemies(settings.difficulty)
+      if (ext != null) {
+        setupExtremeUnits(ext)
+        for (z in map.captureZones) { z.progress = 0f; z.ownerTeam = -1 }
+      } else {
+        rebuildEnemies(settings.difficulty)
+      }
       for (t in map.targets) { t.knockedDown = false; t.tiltAngle = 0f; t.resetTimer = 0f }
       for (p in map.ammoPads) { p.active = true; p.respawnTimer = 0f }
     }
     phase = GamePhase.PLAYING
     publishSnapshot(60)
+  }
+
+  private fun setupExtremeUnits(ext: ExtremeGameMode) {
+    enemies.clear()
+    val diff = settings.difficulty
+    val spawns = navGraph.enemySpawnNodes
+    var nextId = 0
+    fun addUnit(team: Int, variant: EnemyVariant, hp: Int, autoRespawn: Boolean, accent: Triple<Float, Float, Float>) {
+      val sp = spawns[nextId % spawns.size]
+      val agent = EnemyAgent(id = nextId, navGraph = navGraph, spawnNodeId = sp, accentColor = accent)
+      agent.configureUnit(teamId = team, variant = variant, maxHp = hp, autoRespawn = autoRespawn)
+      agent.resetAtSpawn(diff, sp)
+      enemies.add(agent)
+      nextId++
+    }
+    when (ext) {
+      ExtremeGameMode.TEAM_DEATHMATCH -> {
+        repeat(2) { addUnit(0, EnemyVariant.ALLY, 120, true, Triple(0.22f, 0.78f, 1.0f)) }
+        repeat(4) { addUnit(1, EnemyVariant.STANDARD, 100, true, Triple(1.0f, 0.34f, 0.28f)) }
+      }
+      ExtremeGameMode.FREE_FOR_ALL -> {
+        repeat(5) { addUnit(1, EnemyVariant.STANDARD, 95, true, enemyAccents[it % enemyAccents.size]) }
+      }
+      ExtremeGameMode.DOMINATION -> {
+        repeat(2) { addUnit(0, EnemyVariant.ALLY, 120, true, Triple(0.22f, 0.78f, 1.0f)) }
+        repeat(4) { addUnit(1, EnemyVariant.STANDARD, 100, true, Triple(1.0f, 0.34f, 0.28f)) }
+      }
+      ExtremeGameMode.SURVIVAL -> spawnWave(waveNumber, zombieMode = false, hardcore = false)
+      ExtremeGameMode.ZOMBIE_APOCALYPSE -> spawnWave(waveNumber, zombieMode = true, hardcore = false)
+      ExtremeGameMode.HARDCORE_SURVIVAL -> spawnWave(waveNumber, zombieMode = false, hardcore = true)
+      ExtremeGameMode.SNIPER_CHALLENGE -> {
+        repeat(3) { addUnit(1, EnemyVariant.STANDARD, 85, true, Triple(0.95f, 0.85f, 0.28f)) }
+      }
+      ExtremeGameMode.GUN_GAME -> {
+        repeat(4) { addUnit(1, EnemyVariant.STANDARD, 90, true, Triple(0.75f, 0.42f, 1.0f)) }
+      }
+      ExtremeGameMode.TRAINING_RANGE -> {
+        // Pure targets & sandbox — keep 1 calm stationary/roaming practice unit
+        addUnit(1, EnemyVariant.STANDARD, 100, true, Triple(0.24f, 0.90f, 0.96f))
+      }
+      ExtremeGameMode.BOSS_CHALLENGE -> {
+        addUnit(1, EnemyVariant.BOSS_TITAN, 1200, false, Triple(1.0f, 0.18f, 0.24f))
+        addUnit(1, EnemyVariant.STANDARD, 90, true, Triple(1.0f, 0.56f, 0.16f))
+      }
+      else -> {}
+    }
+  }
+
+  private fun spawnWave(wave: Int, zombieMode: Boolean, hardcore: Boolean) {
+    enemies.clear()
+    val diff = if (hardcore) EnemyDifficulty.HARD else settings.difficulty
+    val spawns = navGraph.enemySpawnNodes
+    val count = if (zombieMode) (3 + wave).coerceAtMost(8) else (2 + wave).coerceAtMost(6)
+    for (i in 0 until count) {
+      val variant = when {
+        zombieMode && wave >= 3 && i == 0 -> EnemyVariant.ZOMBIE_BRUTE
+        zombieMode && i % 2 == 1 -> EnemyVariant.ZOMBIE_RUNNER
+        zombieMode -> EnemyVariant.ZOMBIE_SHAMBLER
+        else -> EnemyVariant.STANDARD
+      }
+      val hp = when (variant) {
+        EnemyVariant.ZOMBIE_BRUTE -> 220 + wave * 35
+        EnemyVariant.ZOMBIE_RUNNER -> 75 + wave * 10
+        EnemyVariant.ZOMBIE_SHAMBLER -> 105 + wave * 15
+        else -> (if (hardcore) 110 else 85) + wave * 12
+      }
+      val accent = when (variant) {
+        EnemyVariant.ZOMBIE_BRUTE -> Triple(0.55f, 1.0f, 0.24f)
+        EnemyVariant.ZOMBIE_RUNNER -> Triple(0.84f, 1.0f, 0.28f)
+        EnemyVariant.ZOMBIE_SHAMBLER -> Triple(0.38f, 0.88f, 0.34f)
+        else -> Triple(1.0f, 0.38f, 0.24f)
+      }
+      val sp = spawns[i % spawns.size]
+      val agent = EnemyAgent(id = i, navGraph = navGraph, spawnNodeId = sp, accentColor = accent)
+      agent.configureUnit(teamId = 1, variant = variant, maxHp = hp, autoRespawn = false)
+      agent.resetAtSpawn(diff, sp)
+      enemies.add(agent)
+    }
+    showHint("WAVE $wave")
   }
 
   fun respawnAtCheckpoint() {
@@ -418,7 +727,7 @@ class GameSimulation(
     shootController.onCancel()
     adsActive = false
     adsBlend = 0f
-    magAmmo = PistolSpec.MAG_SIZE
+    magAmmo = effectiveMagSize
     reserveAmmo = PistolSpec.MAX_RESERVE
     reloadTimer = 0f
     fireCooldown = 0f
@@ -436,6 +745,7 @@ class GameSimulation(
     threatAngleDeg = 0f
     playerRespawnTimer = 0f
     deathAnimBlend = 0f
+    playerHp = playerMaxHp
     spawnProtectionTimer = SPAWN_PROTECTION_SEC
     clearEnemyProjectiles()
     phase = GamePhase.PLAYING
@@ -461,6 +771,7 @@ class GameSimulation(
     remotePlayers.clear()
     multiplayerEventsQueue = null
     clearEnemyProjectiles()
+    consumePendingRemoteMaps(rebuildGlMeshes = false)
   }
 
   fun addLookDelta(dxPx: Float, dyPx: Float) {
@@ -496,7 +807,9 @@ class GameSimulation(
     val diffChanged = settings.difficulty != newSettings.difficulty
     settings = newSettings
     sound.masterVolume = newSettings.masterVolume
+    sound.musicVolume = newSettings.musicVolume
     sound.muted = newSettings.muted
+    sound.musicMuted = newSettings.musicMuted
     sound.hapticsEnabled = newSettings.hapticsEnabled
     if (diffChanged) {
       syncEnemyDifficulty(newSettings.difficulty)
@@ -560,6 +873,11 @@ class GameSimulation(
         return
       }
 
+      // Apply pending remote maps while safely idle in MENU
+      if (phase == GamePhase.MENU) {
+        consumePendingRemoteMaps(rebuildGlMeshes = false)
+      }
+
       // Animate parkour AI roaming live behind the main menu screen when previewing Shooter
       if (phase == GamePhase.MENU && mode == GameMode.SHOOTER) {
         val diff = settings.difficulty
@@ -570,6 +888,11 @@ class GameSimulation(
       updateFx(dt)
       publishSnapshot(fps)
       return
+    }
+
+    if (activeMission != null && mode == GameMode.SHOOTER) {
+      checkMissionVictory()
+      if (phase != GamePhase.PLAYING) return
     }
 
     if (spawnProtectionTimer > 0f) {
@@ -607,10 +930,28 @@ class GameSimulation(
         currentFov = Math3D.lerp(currentFov, targetFov, Math3D.smoothFactor(12f, dt))
       }
       GameMode.SHOOTER -> {
+        if (activeMission != null || activeExtremeMode != null) missionTimeSec += dt
+        val ext = activeExtremeMode
+        if (ext != null && ext.matchDurationSec > 0f && !extremeMatchFinished) {
+          matchTimeRemainingSec = (matchTimeRemainingSec - dt).coerceAtLeast(0f)
+          if (matchTimeRemainingSec <= 0f) {
+            val won = when (ext) {
+              ExtremeGameMode.TEAM_DEATHMATCH, ExtremeGameMode.DOMINATION -> teamBlueScore >= teamRedScore
+              ExtremeGameMode.SNIPER_CHALLENGE -> (targetsHit + enemiesDefeated) >= ext.scoreLimit / 2
+              ExtremeGameMode.FREE_FOR_ALL, ExtremeGameMode.GUN_GAME -> enemiesDefeated >= ext.scoreLimit / 2
+              else -> false
+            }
+            finishExtremeMatch(won)
+            return
+          }
+        }
         updatePistolState(dt)
         updateEnemies(dt)
         updateEnemyProjectiles(dt)
         updateTargetsAndPads(dt)
+        if (ext != null && !extremeMatchFinished) {
+          updateExtremeRules(ext, dt)
+        }
       }
       GameMode.MULTIPLAYER -> {
         updatePistolState(dt)
@@ -626,13 +967,161 @@ class GameSimulation(
     publishSnapshot(fps)
   }
 
+  private fun updateExtremeRules(ext: ExtremeGameMode, dt: Float) {
+    when (ext) {
+      ExtremeGameMode.TEAM_DEATHMATCH -> {
+        allyScoreTickAccum += dt
+        if (allyScoreTickAccum >= 6.5f) {
+          allyScoreTickAccum = 0f
+          if (Random.nextFloat() < 0.56f) teamBlueScore++ else teamRedScore++
+        }
+        if (teamBlueScore >= scoreLimit) finishExtremeMatch(true)
+        else if (teamRedScore >= scoreLimit) finishExtremeMatch(false)
+      }
+      ExtremeGameMode.FREE_FOR_ALL -> {
+        if (enemiesDefeated >= scoreLimit) finishExtremeMatch(true)
+      }
+      ExtremeGameMode.DOMINATION -> {
+        // Player captures nearby zone
+        for (z in map.captureZones) {
+          val dx = playerX - z.x
+          val dz = playerZ - z.z
+          if (dx * dx + dz * dz <= z.radius * z.radius) {
+            z.progress = (z.progress + dt * 0.45f).coerceIn(-1f, 1f)
+            if (z.progress >= 0.99f && z.ownerTeam != 0) {
+              z.ownerTeam = 0
+              sound.playAmmoPickup()
+              showHint("${z.label} CAPTURED")
+            }
+          } else {
+            val enemyNear = enemies.any { it.alive && it.teamId == 1 && (it.x - z.x) * (it.x - z.x) + (it.z - z.z) * (it.z - z.z) <= (z.radius + 1.5f) * (z.radius + 1.5f) }
+            if (enemyNear) {
+              z.progress = (z.progress - dt * 0.30f).coerceIn(-1f, 1f)
+              if (z.progress <= -0.99f) z.ownerTeam = 1
+            }
+          }
+        }
+        domTickAccum += dt
+        if (domTickAccum >= 1.5f) {
+          domTickAccum = 0f
+          val blueZones = map.captureZones.count { it.ownerTeam == 0 }
+          val redZones = map.captureZones.count { it.ownerTeam == 1 }
+          teamBlueScore += blueZones * 2
+          teamRedScore += redZones * 2
+          if (teamBlueScore >= scoreLimit) finishExtremeMatch(true)
+          else if (teamRedScore >= scoreLimit) finishExtremeMatch(false)
+        }
+      }
+      ExtremeGameMode.SURVIVAL, ExtremeGameMode.ZOMBIE_APOCALYPSE, ExtremeGameMode.HARDCORE_SURVIVAL -> {
+        if (enemies.isNotEmpty() && enemies.none { it.alive }) {
+          if (waveNumber >= waveTotal) {
+            finishExtremeMatch(true)
+          } else {
+            waveNumber++
+            playerHp = (playerHp + 25).coerceAtMost(playerMaxHp)
+            sound.playAmmoPickup()
+            spawnWave(
+              wave = waveNumber,
+              zombieMode = ext == ExtremeGameMode.ZOMBIE_APOCALYPSE,
+              hardcore = ext == ExtremeGameMode.HARDCORE_SURVIVAL,
+            )
+          }
+        }
+      }
+      ExtremeGameMode.SNIPER_CHALLENGE -> {
+        if (targetsHit + enemiesDefeated >= scoreLimit) finishExtremeMatch(true)
+      }
+      ExtremeGameMode.GUN_GAME -> {
+        val targetTier = (enemiesDefeated / 2).coerceIn(0, WeaponArchetype.gunGameLadder.lastIndex)
+        if (targetTier > weaponTierIndex) {
+          weaponTierIndex = targetTier
+          activeWeapon = WeaponArchetype.gunGameLadder[weaponTierIndex]
+          magAmmo = activeWeapon.magSize
+          reserveAmmo = activeWeapon.reserveSize
+          reloadTimer = 0f
+          sound.playAmmoPickup()
+          showHint("UPGRADE: ${activeWeapon.labelEn}")
+        }
+        if (enemiesDefeated >= scoreLimit) finishExtremeMatch(true)
+      }
+      ExtremeGameMode.BOSS_CHALLENGE -> {
+        val boss = enemies.firstOrNull { it.variant == EnemyVariant.BOSS_TITAN }
+        if (boss != null && !boss.alive) {
+          finishExtremeMatch(true)
+        }
+      }
+      else -> {}
+    }
+  }
+
+  private fun finishExtremeMatch(victory: Boolean) {
+    val ext = activeExtremeMode ?: return
+    if (extremeMatchFinished) return
+    extremeMatchFinished = true
+    shootController.onCancel()
+    adsActive = false
+    clearEnemyProjectiles()
+    val acc = if (shotsFired > 0) ((shotsHit.toFloat() / shotsFired) * 100f).toInt().coerceIn(0, 100) else 0
+    val elapsed = if (ext.isParkourBased) courseTimeSec else missionTimeSec
+    val medal = when {
+      !victory -> MatchMedal.NONE
+      ext.isParkourBased && elapsed <= ext.matchDurationSec * 0.55f -> MatchMedal.GOLD
+      ext.isParkourBased && elapsed <= ext.matchDurationSec * 0.80f -> MatchMedal.SILVER
+      !ext.isParkourBased && (acc >= 55 || waveNumber >= waveTotal || teamBlueScore - teamRedScore >= 10) -> MatchMedal.GOLD
+      !ext.isParkourBased && (acc >= 30 || victory) -> MatchMedal.SILVER
+      else -> MatchMedal.BRONZE
+    }
+    if (victory) sound.playVictory() else sound.playPlayerHit()
+    phase = GamePhase.MATCH_ENDED
+    val result = ExtremeMatchResult(
+      mode = ext,
+      victory = victory,
+      score = if (ext == ExtremeGameMode.TEAM_DEATHMATCH || ext == ExtremeGameMode.DOMINATION) teamBlueScore else enemiesDefeated + targetsHit,
+      secondaryScore = teamRedScore,
+      kills = enemiesDefeated,
+      waveReached = waveNumber,
+      accuracyPct = acc,
+      elapsedSec = elapsed,
+      medal = medal,
+      coinsEarned = ext.rewardCoins,
+      tokensEarned = ext.rewardTokens,
+      xpEarned = ext.rewardXp,
+      leveledUp = false,
+      newLevel = 1,
+    )
+    onExtremeMatchComplete?.invoke(result)
+    publishSnapshot(60)
+  }
+
   private fun updateParkourCourse(dt: Float) {
+    // Advance moving platforms & carry the standing player smoothly
+    if (parkourMap.movingPlatforms.isNotEmpty()) {
+      for (mp in parkourMap.movingPlatforms) {
+        mp.update(timeSec)
+        val dx = kotlin.math.abs(playerX - mp.x)
+        val dz = kotlin.math.abs(playerZ - mp.z)
+        if (dx <= mp.halfW + 0.35f && dz <= mp.halfL + 0.35f && kotlin.math.abs(playerY - (mp.y + mp.halfH)) < 0.35f) {
+          playerX += mp.lastDeltaX
+          playerY += mp.lastDeltaY
+          playerZ += mp.lastDeltaZ
+        }
+      }
+    }
+
     // Start optional speedrun timer automatically on first movement input
     if (!courseTimerStarted && (moveX * moveX + moveY * moveY > 0.04f || !isGrounded || isSliding)) {
       courseTimerStarted = true
     }
     if (courseTimerStarted) {
       courseTimeSec += dt
+      val ext = activeExtremeMode
+      if (ext != null && ext.matchDurationSec > 0f && !extremeMatchFinished) {
+        matchTimeRemainingSec = (ext.matchDurationSec - courseTimeSec).coerceAtLeast(0f)
+        if (matchTimeRemainingSec <= 0f) {
+          finishExtremeMatch(false)
+          return
+        }
+      }
     }
 
     // Check void fall -> smooth instant respawn at latest checkpoint
@@ -650,7 +1139,11 @@ class GameSimulation(
       if (dx <= cp.halfSizeX && dz <= cp.halfSizeZ && dy <= 2.4f) {
         cp.reached = true
         if (cp.isFinish) {
-          sound.playEnemyDown()
+          if (activeExtremeMode != null) {
+            finishExtremeMatch(true)
+            return
+          }
+          sound.playVictory()
           val prevBest = settings.bestParkourTimeSec
           isNewBestTime = prevBest <= 0f || courseTimeSec < prevBest
           if (isNewBestTime) {
@@ -659,6 +1152,7 @@ class GameSimulation(
             settingsStore.save(next)
           }
           phase = GamePhase.COURSE_COMPLETE
+          onCourseComplete?.invoke(activeCourseId, courseTimeSec)
           publishSnapshot(60)
           return
         } else {
@@ -683,11 +1177,22 @@ class GameSimulation(
 
     for (i in enemies.indices) {
       val e = enemies[i]
-      val shot = e.update(dt, map, diff, combatEnabled = true, playerX, playerY, playerZ)
-      if (shot != null) {
+      val isFriendly = e.teamId == 0
+      val shot = e.update(
+        dt = dt,
+        map = map,
+        difficulty = diff,
+        combatEnabled = !isFriendly && activeExtremeMode != ExtremeGameMode.TRAINING_RANGE,
+        playerX = playerX,
+        playerY = playerY,
+        playerZ = playerZ,
+        reactionMult = remoteConfig.enemyReactionMult,
+        spreadMult = remoteConfig.enemySpreadMult,
+      )
+      if (shot != null && !isFriendly) {
         spawnEnemyProjectile(shot)
       }
-      if (e.alive && e.isTargetingPlayer) {
+      if (e.alive && !isFriendly && e.isTargetingPlayer) {
         anyTargeting = true
         val dx = e.x - playerX
         val dz = e.z - playerZ
@@ -786,6 +1291,29 @@ class GameSimulation(
           continue
         }
         recycleEnemyProjectileAt(i)
+        val m = activeMission
+        val ext = activeExtremeMode
+        val incomingDmg = when {
+          ext == ExtremeGameMode.HARDCORE_SURVIVAL -> 38
+          ext == ExtremeGameMode.BOSS_CHALLENGE -> 28
+          ext == ExtremeGameMode.ZOMBIE_APOCALYPSE -> 22
+          ext != null -> 20
+          m != null -> m.enemyDamage
+          else -> 0
+        }
+        if (incomingDmg > 0 && playerHp > incomingDmg) {
+          playerHp -= incomingDmg
+          damageFlashAlpha = 0.72f
+          screenShake = (screenShake + 0.14f).coerceAtMost(0.32f)
+          sound.playPlayerHit()
+          i--
+          continue
+        }
+        playerHp = 0
+        if (ext == ExtremeGameMode.HARDCORE_SURVIVAL || ext == ExtremeGameMode.ZOMBIE_APOCALYPSE || ext == ExtremeGameMode.SURVIVAL) {
+          finishExtremeMatch(false)
+          return
+        }
         eliminatePlayer()
         return
       }
@@ -899,7 +1427,7 @@ class GameSimulation(
         isSliding = false
       }
     } else {
-      val baseSpd = if (mode == GameMode.SHOOTER && adsActive) 4.6f else 9.6f
+      val baseSpd = (if (mode == GameMode.SHOOTER && adsActive) 4.6f else 9.6f) * remoteConfig.playerMoveSpeedMult
       targetVx = (fwdX * my + rightX * mx) * baseSpd
       targetVz = (fwdZ * my + rightZ * mx) * baseSpd
     }
@@ -923,7 +1451,7 @@ class GameSimulation(
     }
 
     if (jumpBufferTimer > 0f && coyoteTimer > 0f && !world.hasLowCeiling(playerX, playerY, playerZ)) {
-      velY = 8.15f // high snappy parkour jump!
+      velY = 8.15f * remoteConfig.playerJumpMult // high snappy parkour jump!
       // Slight speed carry on slide-jump cancel!
       if (isSliding) {
         velX *= 1.15f
@@ -1054,7 +1582,7 @@ class GameSimulation(
       reloadTimer -= dt
       if (reloadTimer <= 0f) {
         reloadTimer = 0f
-        val needed = PistolSpec.MAG_SIZE - magAmmo
+        val needed = (effectiveMagSize - magAmmo).coerceAtLeast(0)
         val take = minOf(needed, reserveAmmo)
         magAmmo += take
         reserveAmmo -= take
@@ -1078,17 +1606,22 @@ class GameSimulation(
       isSprinting -> PistolSpec.SPRINT_FOV_DEG
       else -> PistolSpec.HIP_FOV_DEG
     }
-    val targetFov = Math3D.lerp(baseFov, PistolSpec.ADS_FOV_DEG, adsBlend)
+    val targetFov = Math3D.lerp(baseFov, if (activeExtremeMode != null) activeWeapon.adsFovDeg else PistolSpec.ADS_FOV_DEG, adsBlend)
     currentFov = Math3D.lerp(currentFov, targetFov, Math3D.smoothFactor(14f, dt))
   }
 
   private fun startReload() {
-    if (reloadTimer > 0f || magAmmo >= PistolSpec.MAG_SIZE) return
+    if (reloadTimer > 0f || magAmmo >= effectiveMagSize) return
     if (reserveAmmo <= 0) {
+      if (activeExtremeMode == ExtremeGameMode.HARDCORE_SURVIVAL) {
+        showHint("OUT OF AMMO")
+        sound.playDryFire()
+        return
+      }
       // Seamless practice top-up if user runs completely empty on arena
-      reserveAmmo = PistolSpec.MAX_RESERVE
+      reserveAmmo = if (activeExtremeMode != null) activeWeapon.reserveSize else PistolSpec.MAX_RESERVE
     }
-    reloadTimer = PistolSpec.RELOAD_TIME
+    reloadTimer = effectiveReloadTime
     // Temporarily exit ADS & clear any held shoot pointer cleanly so no shot fires mid-reload
     shootController.onCancel()
     adsActive = false
@@ -1096,13 +1629,16 @@ class GameSimulation(
   }
 
   private fun firePistol(useAimed: Boolean = adsActive) {
-    fireCooldown = PistolSpec.FIRE_INTERVAL
+    fireCooldown = effectiveFireInterval
     if (magAmmo <= 0) {
       sound.playDryFire()
       startReload()
       return
     }
-    magAmmo--
+    if (activeExtremeMode != ExtremeGameMode.TRAINING_RANGE) {
+      magAmmo--
+    }
+    shotsFired++
     recoilKick = 1f
     muzzleFlashTimer = 0.055f
     screenShake = (screenShake + 0.075f).coerceAtMost(0.32f)
@@ -1119,22 +1655,28 @@ class GameSimulation(
     dynamicLightIntensity = 2.4f
 
     val effectiveAdsBlend = if (useAimed) 1f else adsBlend
-    val spreadDeg = if (useAimed) {
-      PistolSpec.ADS_SPREAD_DEG
+    val baseSpread = if (activeExtremeMode != null) activeWeapon.spreadDeg else PistolSpec.BASE_SPREAD_DEG
+    val pellets = if (activeExtremeMode != null) activeWeapon.pellets else 1
+    val spreadDeg = if (useAimed && pellets == 1) {
+      if (activeExtremeMode == null) PistolSpec.ADS_SPREAD_DEG else baseSpread * 0.25f
     } else {
-      Math3D.lerp(PistolSpec.BASE_SPREAD_DEG, PistolSpec.ADS_SPREAD_DEG, effectiveAdsBlend) *
-        (if (isSprinting) 1.12f else 1f)
-    }
-    if (spreadDeg > 0.0001f) {
-      val yj = (Random.nextFloat() * 2f - 1f) * spreadDeg
-      val pj = (Random.nextFloat() * 2f - 1f) * spreadDeg
-      Math3D.forwardFromYawPitch(yawDeg + yj, pitchDeg + pj, tmpFwd)
+      Math3D.lerp(baseSpread, baseSpread * 0.45f, effectiveAdsBlend) * (if (isSprinting) 1.12f else 1f)
     }
 
-    castShot(tmpCamEye.x, tmpCamEye.y, tmpCamEye.z, tmpFwd.x, tmpFwd.y, tmpFwd.z)
+    for (p in 0 until pellets) {
+      if (spreadDeg > 0.0001f) {
+        val yj = (Random.nextFloat() * 2f - 1f) * spreadDeg
+        val pj = (Random.nextFloat() * 2f - 1f) * spreadDeg
+        Math3D.forwardFromYawPitch(yawDeg + yj, pitchDeg + pj, tmpFwd)
+      } else {
+        Math3D.forwardFromYawPitch(yawDeg, pitchDeg, tmpFwd)
+      }
+      castShot(tmpCamEye.x, tmpCamEye.y, tmpCamEye.z, tmpFwd.x, tmpFwd.y, tmpFwd.z)
+    }
 
-    // Snappy pistol recoil kick + automatic recovery
-    val rp = PistolSpec.RECOIL_PITCH_DEG * (if (useAimed) 0.68f else 1f)
+    // Snappy weapon recoil kick + automatic recovery
+    val baseRecoil = if (activeExtremeMode != null) activeWeapon.recoilPitchDeg else PistolSpec.RECOIL_PITCH_DEG
+    val rp = baseRecoil * (if (useAimed) 0.68f else 1f)
     val ry = (Random.nextFloat() * 2f - 1f) * PistolSpec.RECOIL_YAW_DEG * (if (useAimed) 0.6f else 1f)
     pitchDeg = Math3D.clamp(pitchDeg + rp, -84f, 84f)
     yawDeg += ry
@@ -1174,15 +1716,16 @@ class GameSimulation(
     }
 
     if (mode == GameMode.SHOOTER) {
-      // Check active parkour AI enemies (headshot + body hitboxes!)
+      // Check active parkour AI enemies (skip friendly allies; scale hitbox by scaleMult)
       for (e in enemies) {
-        if (!e.alive) continue
-        val ht = Math3D.rayIntersectsSphere(ox, oy, oz, dx, dy, dz, e.x, e.headCenterY, e.z, e.headRadius * 1.22f, bestDist)
+        if (!e.alive || e.teamId == 0) continue
+        val s = e.scaleMult
+        val ht = Math3D.rayIntersectsSphere(ox, oy, oz, dx, dy, dz, e.x, e.y + 1.48f * s, e.z, e.headRadius * 1.22f * s, bestDist)
         if (ht >= 0f && ht < bestDist) {
           bestDist = ht; hitEnemy = e; hitEnemyHead = true; hitTargetId = -1
           continue
         }
-        val bt = Math3D.rayIntersectsSphere(ox, oy, oz, dx, dy, dz, e.x, e.bodyCenterY, e.z, e.bodyRadius * 1.20f, bestDist)
+        val bt = Math3D.rayIntersectsSphere(ox, oy, oz, dx, dy, dz, e.x, e.y + 0.85f * s, e.z, e.bodyRadius * 1.20f * s, bestDist)
         if (bt >= 0f && bt < bestDist) {
           bestDist = bt; hitEnemy = e; hitEnemyHead = false; hitTargetId = -1
         }
@@ -1221,22 +1764,46 @@ class GameSimulation(
           rt.knockedDown = true
           rt.resetTimer = 3.2f
           targetsHit++
+          shotsHit++
           hitMarkerAlpha = 1f
           hitMarkerHeadshot = hitBullseye
+          val vc = activeCosmetics.vfxColor
           sound.playTargetHit(hitBullseye)
-          spawnBurst(hx, hy, hz, if (hitBullseye) 12 else 7, 1f, 0.72f, 0.22f, 4.4f)
+          spawnBurst(hx, hy, hz, if (hitBullseye) 12 else 7, vc.first, vc.second, vc.third, 4.4f)
           if (hitBullseye) showHint("BULLSEYE")
+          onCombatStat?.invoke(false, false, true)
+          checkMissionVictory()
         }
       }
       hitEnemy != null -> {
-        val eliminated = hitEnemy.eliminate(settings.difficulty)
+        shotsHit++
+        val eliminated = if (activeExtremeMode != null && hitEnemy.maxHp > 0 && activeExtremeMode != ExtremeGameMode.SNIPER_CHALLENGE) {
+          val dmg = activeWeapon.damage * (if (hitEnemyHead) 2 else 1)
+          hitEnemy.applyDamage(dmg, settings.difficulty)
+        } else {
+          // Preserve classic instant one-shot elimination!
+          hitEnemy.eliminate(settings.difficulty)
+        }
         hitMarkerAlpha = 1f
         hitMarkerHeadshot = hitEnemyHead || eliminated
         if (eliminated) {
           enemiesDefeated++
+          if (activeExtremeMode == ExtremeGameMode.TEAM_DEATHMATCH) teamBlueScore++
+          val vc = activeWeapon.tracerRgb
           sound.playEnemyDown()
-          spawnBurst(hx, hy, hz, 14, 1f, 0.62f, 0.20f, 4.8f)
-          showHint(if (hitEnemyHead) "HEADSHOT KO" else "ELIMINATED")
+          spawnBurst(hx, hy, hz, if (hitEnemy.variant == EnemyVariant.BOSS_TITAN) 26 else 14, vc.first, vc.second, vc.third, 4.8f)
+          showHint(
+            when {
+              hitEnemy.variant == EnemyVariant.BOSS_TITAN -> "TITAN DEFEATED!"
+              hitEnemyHead -> "HEADSHOT KO"
+              else -> "ELIMINATED"
+            },
+          )
+          onCombatStat?.invoke(true, hitEnemyHead, false)
+          checkMissionVictory()
+        } else {
+          sound.playTargetHit(hitEnemyHead)
+          spawnBurst(hx, hy, hz, 6, 1.0f, 0.72f, 0.28f, 3.6f)
         }
       }
       hitRemote != null -> {
@@ -1362,7 +1929,7 @@ class GameSimulation(
 
   fun getReloadProgress(): Float {
     if (reloadTimer <= 0f) return 0f
-    return (1f - reloadTimer / PistolSpec.RELOAD_TIME).coerceIn(0f, 1f)
+    return (1f - reloadTimer / effectiveReloadTime.coerceAtLeast(0.1f)).coerceIn(0f, 1f)
   }
 
   private fun emitMultiplayerMoveSnapshot() {
@@ -1511,6 +2078,48 @@ class GameSimulation(
     val spreadBase = Math3D.lerp(PistolSpec.BASE_SPREAD_DEG, PistolSpec.ADS_SPREAD_DEG, adsBlend)
     val spreadPx = 6f + spreadBase * 8.5f + (if (isSprinting) 4f else 0f) + recoilKick * 11f
     val activeRemoteCount = remotePlayers.count { it.alive }
+    val boss = enemies.firstOrNull { it.variant == EnemyVariant.BOSS_TITAN && it.alive }
+    val mapDef = map.activeArenaMapId
+    val activeTod = if (settings.timeOfDay == TimeOfDayPreset.AUTO) mapDef.defaultTimeOfDay else settings.timeOfDay
+    val activeWeather = if (settings.weather == WeatherType.AUTO) mapDef.defaultWeather else settings.weather
+    val accPct = if (shotsFired > 0) ((shotsHit.toFloat() / shotsFired) * 100f).toInt().coerceIn(0, 100) else 0
+    val hw = map.halfW.coerceAtLeast(1f)
+    val hl = map.halfL.coerceAtLeast(1f)
+    val dots = if (activeExtremeMode?.hasMinimap == true || mode == GameMode.SHOOTER) {
+      buildList {
+        for (e in enemies) {
+          if (!e.alive) continue
+          val kind = when {
+            e.variant == EnemyVariant.BOSS_TITAN -> 6
+            e.teamId == 0 -> 0
+            else -> 1
+          }
+          add(HudMinimapDot((e.x / hw).coerceIn(-1f, 1f), (e.z / hl).coerceIn(-1f, 1f), kind))
+        }
+        if (activeExtremeMode == ExtremeGameMode.DOMINATION) {
+          for (z in map.captureZones) {
+            val kind = when (z.ownerTeam) {
+              0 -> 4
+              1 -> 5
+              else -> 3
+            }
+            add(HudMinimapDot((z.x / hw).coerceIn(-1f, 1f), (z.z / hl).coerceIn(-1f, 1f), kind))
+          }
+        }
+      }
+    } else emptyList()
+
+    val zonesStr = if (activeExtremeMode == ExtremeGameMode.DOMINATION) {
+      map.captureZones.joinToString("  ") { z ->
+        val tag = when (z.ownerTeam) {
+          0 -> "B"
+          1 -> "R"
+          else -> "-"
+        }
+        "${z.label}:$tag"
+      }
+    } else ""
+
     snapshot =
       HudSnapshot(
         mode = mode,
@@ -1533,7 +2142,7 @@ class GameSimulation(
         threatAngleDeg = threatAngleDeg,
         enemiesDefeated = enemiesDefeated,
         activeEnemyCount = when (mode) {
-          GameMode.SHOOTER -> enemies.count { it.alive }
+          GameMode.SHOOTER -> enemies.count { it.alive && it.teamId == 1 }
           GameMode.MULTIPLAYER -> activeRemoteCount
           GameMode.PARKOUR -> 0
         },
@@ -1552,7 +2161,52 @@ class GameSimulation(
         playerY = playerY,
         fps = fps,
         statusHint = statusHint,
+        playerHp = playerHp,
+        playerMaxHp = playerMaxHp,
+        activeMissionId = activeMission?.id,
+        missionGoalKills = activeMission?.targetKills ?: 0,
+        missionGoalTargets = activeMission?.targetPlates ?: 0,
+        missionTimeSec = missionTimeSec,
+        activeCourseId = activeCourseId,
+        extremeModeId = activeExtremeMode?.id,
+        activeMapId = mapDef.name,
+        activeWeaponName = activeWeapon.labelEn,
+        weaponTierIndex = weaponTierIndex,
+        weaponTierTotal = if (activeExtremeMode == ExtremeGameMode.GUN_GAME || activeExtremeMode == ExtremeGameMode.TRAINING_RANGE) WeaponArchetype.gunGameLadder.size else 1,
+        matchTimeRemainingSec = matchTimeRemainingSec,
+        teamBlueScore = teamBlueScore,
+        teamRedScore = teamRedScore,
+        scoreLimit = scoreLimit,
+        waveNumber = waveNumber,
+        waveTotal = waveTotal,
+        bossHp = boss?.hp ?: 0,
+        bossMaxHp = boss?.maxHp ?: 0,
+        bossStage = boss?.bossStage ?: 0,
+        accuracyPct = accPct,
+        shotsFired = shotsFired,
+        shotsHit = shotsHit,
+        zonesSummary = zonesStr,
+        playerYawDeg = yawDeg,
+        playerMinimapX = (playerX / hw).coerceIn(-1f, 1f),
+        playerMinimapZ = (playerZ / hl).coerceIn(-1f, 1f),
+        minimapDots = dots,
+        activeWeather = activeWeather,
+        activeTimeOfDay = activeTod,
       )
+  }
+
+  private fun checkMissionVictory() {
+    val m = activeMission ?: return
+    if (phase != GamePhase.PLAYING) return
+    if (enemiesDefeated >= m.targetKills && targetsHit >= m.targetPlates) {
+      shootController.onCancel()
+      adsActive = false
+      clearEnemyProjectiles()
+      sound.playVictory()
+      phase = GamePhase.MISSION_COMPLETE
+      onMissionComplete?.invoke(m.id, missionTimeSec, enemiesDefeated, targetsHit)
+      publishSnapshot(60)
+    }
   }
 
   companion object {

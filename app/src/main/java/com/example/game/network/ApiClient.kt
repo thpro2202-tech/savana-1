@@ -101,6 +101,7 @@ class ApiClient(private val tokenVault: TokenVault) {
   val leaderboardApi: LeaderboardApi = retrofit.create(LeaderboardApi::class.java)
   val roomApi: RoomApi = retrofit.create(RoomApi::class.java)
   val cloudSaveApi: CloudSaveApi = retrofit.create(CloudSaveApi::class.java)
+  val contentApi: ContentApi = retrofit.create(ContentApi::class.java)
 
   fun currentHttpBaseUrl(): String {
     val override = tokenVault.loadCustomBackendHttpUrl()
