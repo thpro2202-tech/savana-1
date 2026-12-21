@@ -9,13 +9,14 @@ permissions:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v5
 
-      - name: Setup Java
+      - name: Setup JDK
         uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -25,14 +26,18 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platforms;android-37'
+          packages: ''
 
-      - name: Verify SDK
+      - name: Install Android 37
+        run: |
+          sdkmanager --install "platforms;android-37"
+
+      - name: Verify Environment
         run: |
           java -version
           sdkmanager --list_installed
 
-      - name: Build APK
+      - name: Build Debug APK
         run: |
           chmod +x ./gradlew
           ./gradlew --no-daemon assembleDebug --stacktrace
