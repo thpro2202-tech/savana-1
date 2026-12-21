@@ -12,27 +12,30 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Get source code
+      - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Java
+      - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      - name: Accept Android Licenses
-        run: yes | sdkmanager --licenses
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-37'
 
-      - name: Install Android SDK
+      - name: Verify SDK
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-37"
-
-      - name: Make Gradle executable
-        run: chmod +x ./gradlew
+          java -version
+          sdkmanager --list_installed
 
       - name: Build APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
