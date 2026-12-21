@@ -1,50 +1,55 @@
-
-name: Savanna Strike APK
+name: Build Debug APK
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-latest
-
+    timeout-minutes: 40
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v4
 
-      - name: Setup JDK
-        uses: actions/setup-java@v5
+      - name: Find Gradle project
+        id: find
+        run: |
+          G=$(find . -name gradlew -not -path "*/node_modules/*" | head -n1)
+          echo "gradlew found: $G"
+          [ -n "$G" ] || { echo "::error::gradlew not found"; exit 1; }
+          echo "dir=$(dirname "$G")" >> "$GITHUB_OUTPUT"
+
+      - name: Show versions used by project
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          cat gradle/wrapper/gradle-wrapper.properties | grep distributionUrl
+          grep -rEn "com.android.tools.build|com.android.application|kotlin|compileSdk|targetSdk|minSdk|JavaVersion|jvmTarget" \
+            --include=*.gradle --include=*.kts --include=*.toml . | head -40
+          cat local.properties 2>/dev/null || true
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
+          java-version: 17          # فقط اگر نسخه‌ی AGP/Gradle با ۱۷ سازگار باشد (پایین را ببین)
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+      - name: Accept Android licenses (preinstalled SDK)
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/cmdline-tools" || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: List APKs
+        run: find . -name "*.apk" -not -path "*/node_modules/*"
+
+      - uses: actions/upload-artifact@v4
         with:
-          packages: ''
-
-      - name: Install Android 37
-        run: |
-          sdkmanager --install "platforms;android-37"
-
-      - name: Verify Environment
-        run: |
-          java -version
-          sdkmanager --list_installed
-
-      - name: Build Debug APK
-        run: |
-          chmod +x ./gradlew
-          ./gradlew --no-daemon assembleDebug --stacktrace
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: Savanna-Strike-APK
-          path: app/build/outputs/apk/debug/*.apk
+          name: savanna-strike-debug-apk
+          path: "**/build/outputs/apk/debug/*.apk"
           if-no-files-found: error
