@@ -430,6 +430,7 @@ private fun GameRoot(
                   onUpdateSettings = { updateSettings(it) },
                   onLaunch = { mode, mapId ->
                     soundEngine.playUiClick()
+                    lastMission = null
                     lastExtremeMode = mode
                     lastExtremeMap = mapId
                     pendingExtremeResult = null
@@ -631,7 +632,11 @@ private fun GameRoot(
                 onRestart = {
                   pendingReward = null
                   val activeM = lastMission
-                  if (hud.mode == GameMode.SHOOTER && activeM != null) {
+                  val activeExtreme = lastExtremeMode
+                  if (hud.extremeModeId != null && activeExtreme != null) {
+                    pendingExtremeResult = null
+                    sim.startExtremeMode(activeExtreme, lastExtremeMap)
+                  } else if (hud.mode == GameMode.SHOOTER && activeM != null) {
                     sim.startShooterMission(activeM)
                   } else if (hud.mode == GameMode.PARKOUR) {
                     sim.startParkourCourse(lastCourseId)

@@ -1,0 +1,174 @@
+name: Build Signed Release APK & AAB
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run Android unit & Robolectric tests before building Release"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Signed Release Build (Myket / Android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required signing secrets
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=0
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing required secret: RELEASE_KEYSTORE_BASE64"
+            missing=1
+          fi
+          if [ -z "$STORE_PASSWORD" ]; then
+            echo "::error::Missing required secret: STORE_PASSWORD"
+            missing=1
+          fi
+          if [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing required secret: KEY_PASSWORD"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Configure RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD under Settings -> Secrets and variables -> Actions. Refusing to produce an unsigned or debug-signed Release APK."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode and verify release keystore (outside workspace)
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="$RUNNER_TEMP/my-upload-key.jks"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          # Verify keystore integrity and confirm required alias "upload" matches app/build.gradle.kts
+          if ! keytool -list -keystore "$KEYSTORE_FILE" -storepass:env STORE_PASSWORD -alias upload > /dev/null; then
+            echo "::error::Keystore decoding failed, STORE_PASSWORD is wrong, or alias 'upload' was not found in the keystore."
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          echo "Keystore verified with alias 'upload'."
+
+      - name: Configure optional .env overrides from secrets
+        env:
+          BACKEND_BASE_URL: ${{ secrets.BACKEND_BASE_URL }}
+          WS_BASE_URL: ${{ secrets.WS_BASE_URL }}
+        run: |
+          rm -f .env
+          if [ -n "$BACKEND_BASE_URL" ]; then
+            echo "BACKEND_BASE_URL=$BACKEND_BASE_URL" >> .env
+          fi
+          if [ -n "$WS_BASE_URL" ]; then
+            echo "WS_BASE_URL=$WS_BASE_URL" >> .env
+          fi
+          if [ -f .env ]; then
+            echo "Custom backend URLs written to .env from secrets."
+          else
+            echo "Using default backend URLs from .env.example."
+          fi
+
+      - name: Ensure unit-test debug keystore exists (never used for Release signing)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run Android unit & Robolectric tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --stacktrace --no-daemon
+
+      - name: Build signed Release APK and AAB
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace --no-daemon
+
+      - name: Verify Release APK signature and metadata
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::No signed Release APK found in app/build/outputs/apk/release/"
+            exit 1
+          fi
+          BUILD_TOOLS_DIR=$(ls -1d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          echo "Inspecting: $APK_PATH"
+          ls -lh "$APK_PATH"
+          VERIFY_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH")
+          echo "$VERIFY_OUT"
+          if echo "$VERIFY_OUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::Release APK is signed with a Debug certificate! Aborting."
+            exit 1
+          fi
+          "$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH" | head -n 5
+          echo "RELEASE_APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+
+      - name: Upload signed Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: savanna-strike-release-apk
+          path: ${{ env.RELEASE_APK_PATH }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload signed Release AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: savanna-strike-release-aab
+          path: app/build/outputs/bundle/release/*.aab
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload R8 ProGuard mapping file
+        uses: actions/upload-artifact@v4
+        with:
+          name: savanna-strike-release-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Clean up temporary secrets and keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/my-upload-key.jks" .env
+          if [ -n "${KEYSTORE_PATH:-}" ]; then
+            rm -f "$KEYSTORE_PATH"
+          fi

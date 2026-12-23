@@ -331,7 +331,7 @@ fun AuthAndProfileDialog(
                 },
                 testTag = "auth_submit_button",
                 accent = if (isRegisterTab) SavannaAmber else ArmorCyan,
-                enabled = !isLoading && username.trim().length >= 3 && password.length >= 6,
+                enabled = !isLoading && username.trim().length >= 3 && password.length >= (if (isRegisterTab) 8 else 6),
                 modifier = Modifier.fillMaxWidth(),
               )
             }
